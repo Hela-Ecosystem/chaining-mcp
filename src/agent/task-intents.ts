@@ -43,7 +43,9 @@ export function stripNegated(task: string): string {
 
 /** Canonical tools named by the task's intents, in lexicon order. */
 export function intentTools(task: string): string[] {
-  const wanted = stripNegated(task);
+  // Quoted text is data (a query, a message), not the request; a quoted file name still reads as a file.
+  const wanted = stripNegated(task.replace(/"([^"\n]*)"|\x60([^\x60\n]*)\x60|“([^”\n]*)”/g, (_, a, b, c) =>
+    /\.[a-z]\w{0,4}$/i.test(a ?? b ?? c) ? 'quoted.txt' : 'quoted'));
   const tools = [...new Set(TASK_INTENTS.filter((entry) => entry.pattern.test(wanted)).flatMap((entry) => entry.tools))];
   return tools.some((tool) => SHADOWS_READ.has(tool)) ? tools.filter((tool) => tool !== 'read_file') : tools;
 }

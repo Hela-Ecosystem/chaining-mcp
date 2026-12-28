@@ -91,6 +91,11 @@ describe('completion honesty', () => {
     assert.equal(isTaskSettled('read the file "Research and Development.txt"', call), true);
   });
 
+  test('words inside quotes do not choose the tool', () => {
+    assert.deepEqual(intentTools('search the web for "what time is it in Tokyo"'), ['google_search']);
+    assert.deepEqual(intentTools('read "release notes.md"'), ['read_file']);
+  });
+
   test('a call must answer its own clause', () => {
     const clock = (timezone) => [{ tool: 'get_current_time', args: { timezone } }];
     assert.equal(isTaskSettled('what time is it in Tokyo', clock('Asia/Tokyo')), true);
