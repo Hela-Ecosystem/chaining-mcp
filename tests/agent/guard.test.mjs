@@ -94,6 +94,8 @@ describe('completion honesty', () => {
   test('words inside quotes do not choose the tool', () => {
     assert.deepEqual(intentTools('search the web for "what time is it in Tokyo"'), ['google_search']);
     assert.deepEqual(intentTools('read "release notes.md"'), ['read_file']);
+    assert.deepEqual(intentTools('open "https://example.com"'), ['browser_navigate']);
+    assert.deepEqual(intentTools('read "settings.json.backup"'), ['read_file']);
   });
 
   test('a call must answer its own clause', () => {
