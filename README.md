@@ -1,7 +1,7 @@
 # Enterprise Chaining MCP Server (HeLa Mitosis)
 
 <!-- hela:version:start -->
-**MCP server:** `hela-mitosis` · **Version:** `3.2.0` · **Canonical tools:** 24–29 (feature-dependent). [Current tool reference](docs/TOOLS.md).
+**MCP server:** `hela-mitosis` · **Version:** `3.3.0` · **Canonical tools:** 24–29 (feature-dependent). [Current tool reference](docs/TOOLS.md).
 <!-- hela:version:end -->
 
 > **Part of the [HeLa MCP Ecosystem](https://github.com/Hela-Ecosystem/hela-mcp-ecosystem)** — this server is **HeLa Mitosis (`hela-mitosis`)**, the *Orchestrator* component of the HeLa cellular architecture.
@@ -46,6 +46,10 @@ OpenAI key is present, Mitosis skips the dead-end call and returns a structured
 trail) so the user's agent takes over directly.
 ```
 
+**What runs unattended.** `agent_run` and `sequentialthinking` execute only observing tools (read, list, search, time, device and browser state). Anything that can change state comes back as a proposed call for you to run; the local model cannot tell "delete x" from "do not delete x". `HELA_AGENT_ALLOW_WRITES=true` opts in. `workflow_orchestrator` runs the steps you wrote and is not affected.
+
+**Without any model**, the planner tools (`llm_decompose_task`, `llm_suggest_route`, `generate_route_suggestions`, `analyze_with_sequential_thinking`, `suggest_skill_chain`) still answer with a keyword match over the registry (English and Indonesian): `source: lexical`, `degraded: true`, no arguments. `agent_run` returns those candidates as a handoff and executes nothing; `sequentialthinking` keeps recording thoughts.
+
 Escalation provider is **auto-detected** from the environment (`OPENROUTER_API_KEY`, else `OPENAI_API_KEY`; `AGENT_ESCALATION_ENABLED=false` disables). Responses expose `escalation: { configured, provider }` so the calling agent always knows whether a real backend exists.
 
 ### What this gives you (verified)
@@ -57,13 +61,14 @@ Escalation provider is **auto-detected** from the environment (`OPENROUTER_API_K
 | Parallel plans | Evidence-based `dependsOn`: steps whose args are task-grounded run in parallel (20-task battery: parallel share 0.97) |
 | Honest escalation | Confidence-gated, budgeted (`AGENT_MAX_ESCALATIONS`, default 1), one-way, with reasons + timestamps recorded |
 | State you can read | `chaining://sequential/state` lists live sessions; `chaining://agent/status` reports readiness without spawning the engine and never exposes keys |
-| Prompt + skill guidance | Top relevant prebuilt prompts (keyword + `expectedTools` overlap) and skill descriptions are injected into planning/turn-1 context |
+| Prompt + skill guidance | Top relevant prebuilt prompts (keyword + `expectedTools` overlap) and skill descriptions are offered to text models only; Needle gets the bare task (and no recalled memory) because extra text wrecks its tool selection |
 
 ### Honest limitations (read before relying on it)
 
 - **Small model ceiling.** Needle 3 is a 121M *tool-calling* model (with legacy 45M Needle 2 selectable via `NEEDLE_GENERATION=2`), not a general reasoner. Multi-hop reasoning, open-ended prose, and creative writing are NOT its job — those are exactly when the escalation layer should fire. Planning is a router: it picks tools and fills args, it does not argue.
 - **Stochastic variance.** Identical prompts can score 0.97 → 0.005 confidence across runs and occasionally refuse outright. Every mitigation (retry-tolerant planner, saturation guard, escalation budget, honest failures) exists because we hit this live. Plan for retries; never assume a deterministic answer.
-- **Measured planning quality (20-task battery × 3 runs):** 18/20 fully valid, mean expected-tool recall 0.825, mean ~1.3s/plan. **Known weak phrasing:** vague commands refuse ("turn off all the lights", "check disk usage"); 3 two-tool tasks produced partial chains. Sharper phrasing ("dim the living room lights to 30") scores 1.0. Tool *descriptions* in discovery drive recall more than the model size does.
+- **Measured planning quality (`bench:battery`, 20-task toy catalog, 1 run):** 17/20 fully valid, mean expected-tool recall 0.775, ~1.5s/plan (the previous release measured 16/20 and 0.70 on the same host). **Known weak phrasing:** vague commands refuse ("turn off all the lights", "check disk usage"); 3 two-tool tasks produced partial chains. Sharper phrasing ("dim the living room lights to 30") scores 1.0. Tool *descriptions* in discovery drive recall more than the model size does.
+- **Real-catalog planning (`scripts/bench-catalog.mjs`, 20 English and Indonesian tasks, 300 tools):** 20/20 at ~1.1s/plan with Needle and 20/20 at ~11ms with no model, but the lexicon was tuned on these tasks. On 20 phrasings it had not seen: 12/20 with Needle (1 false positive on 6 unservable requests), 13/20 with no model (no false positives). Expect the latter.
 - **Episodic memory & retention with anti-stagnation gates (Oct 2026).** Agent planning and turn-1 decisions query `memory.db` (HeLa Genome) for relevant prior observations. To prevent workflow stagnation:
   1. *Pareto upgrade-only rule:* A workflow is only retained if it achieves the task in fewer/equal steps or without escalation. Longer, clunkier attempts can never overwrite concise workflows.
   2. *Dirty trail filtering:* Runs with repeated tool failures or errors (>2) are discarded before retention.

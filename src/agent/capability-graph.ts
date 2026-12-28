@@ -20,6 +20,7 @@
  */
 
 import { needleFamilyOf } from './needle-provider.js';
+import { intentTools } from './task-intents.js';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultMemoryDbPath, EpisodicMemoryConfig } from './episodic-retention.js';
 
@@ -624,18 +625,50 @@ export function scopeToolsForTask<T extends ToolDecl>(
   return { tools: orderCanonicalTools(keep, task, true), scoped: true, capabilities: caps };
 }
 
-/** Rank tools within a capability shortlist without relying on discovery order. */
+const tokenize = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+/** Only a compound name counts as the user naming a tool: "screenshot" or "tap" are ordinary words. */
+const isNamed = (mentioned: Set<string>, name: string): boolean => name.includes('_') && mentioned.has(name.toLowerCase());
+const INTENT_BOOST = 100;
+const EXPLICIT_NAME_BOOST = 1000;
+
+/**
+ * Rank tools for a task without relying on discovery order: an explicit tool
+ * name first, then lexicon intents, then rarity-weighted word overlap so common
+ * words ("file", "search") cannot drown the specific ones.
+ */
 export function rankToolsForTask<T extends ToolDecl>(tools: T[], task: string): T[] {
-  const tokenize = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  const words = [...new Set(tokenize(task).filter(word => !STOPWORDS.has(word)))];
+  const words = [...new Set(tokenize(task).filter(word => !STOPWORDS.has(word) && word.length > 1))];
   const explicitNames = new Set(task.toLowerCase().match(/[\w-]+/g));
-  return tools.map(tool => {
-    const name = tokenize(tool.name);
-    const description = tokenize(tool.description ?? '');
-    const score = words.reduce((sum, word) => sum + (name.some(term => stemMatches(word, term)) ? 3
-      : description.some(term => stemMatches(word, term)) ? 1 : 0), 0);
-    return { tool, score: score + (explicitNames.has(tool.name.toLowerCase()) ? 10 : 0) };
+  const intents = intentTools(task);
+  const docs = tools.map(tool => ({ tool, name: tokenize(tool.name), description: tokenize(tool.description ?? '') }));
+  const weights = words.map(word => {
+    const matches = docs.map(doc => doc.name.some(term => stemMatches(word, term)) ? 3
+      : doc.description.some(term => stemMatches(word, term)) ? 1 : 0);
+    const frequency = matches.filter(Boolean).length;
+    return { matches, idf: Math.log(1 + docs.length / (1 + frequency)) };
+  });
+  return docs.map(({ tool }, index) => {
+    const intent = intents.indexOf(tool.name);
+    const score = weights.reduce((sum, { matches, idf }) => sum + matches[index] * idf, 0)
+      + (intent >= 0 ? INTENT_BOOST - intent : 0)
+      + (isNamed(explicitNames, tool.name) ? EXPLICIT_NAME_BOOST : 0);
+    return { tool, score };
   }).sort((a, b) => b.score - a.score).map(({ tool }) => tool);
+}
+
+/**
+ * The one tool a clause clearly asks for, or undefined. Conservative on
+ * purpose: an explicit tool name, a lexicon intent, or at least two words of
+ * the tool's own name. A weak lexical overlap is not an answer.
+ */
+export function confidentToolForClause<T extends ToolDecl>(tools: T[], clause: string): T | undefined {
+  const [best] = rankToolsForTask(tools, clause);
+  if (!best) return undefined;
+  const words = tokenize(clause);
+  const mentioned: string[] = clause.toLowerCase().match(/[\w-]+/g) ?? [];
+  const explicit = isNamed(new Set(mentioned), best.name);
+  const nameHits = tokenize(best.name).filter(term => words.some(word => stemMatches(word, term))).length;
+  return explicit || intentTools(clause).includes(best.name) || nameHits >= 2 ? best : undefined;
 }
 
 /** Rendered prompt-list size (same `- name: desc` render as the loop). */

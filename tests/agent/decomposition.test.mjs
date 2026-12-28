@@ -95,7 +95,8 @@ describe('planTask (M7: no heuristic fallback)', () => {
       const plan = await planTask(task, '', undefined, { primary, escalation: failingEscalation() }, catalog);
       assert.equal(seen.length, 1);
       assert.ok(seen[0].length > 0 && seen[0].length < 10);
-      assert.ok(seen[0].some(tool => tool.name === expected));
+      // The engine sees bare names; the plan still carries the cell-prefixed address.
+      assert.ok(seen[0].some(tool => tool.name === expected.replace(/^hela_membrane_/, '')));
       assert.equal(plan.steps[0].tool, expected);
     }
   });

@@ -59,6 +59,7 @@ export interface AgentWorkflowInput {
   limits?: { maxIterations?: number; maxToolCalls?: number; maxExecutionMs?: number };
   /** Task-relevant prompt guidance forwarded to planning and turn-1 context. */
   guidance?: string;
+  blocker?: (task: string, tool: string, args: unknown) => string | undefined;
 }
 
 /**
@@ -79,6 +80,17 @@ export async function runAgentWorkflow(input: AgentWorkflowInput): Promise<{
   const plan = clockTools?.length === 0
     ? { task: input.task, steps: [] }
     : await planTask(input.task, toolsSummary, input.signal, input.providers, tools, input.guidance);
+
+  // A keyword match is a suggestion for the caller, not a decision to act on.
+  if ('source' in plan && plan.source === 'lexical') {
+    const decision = { action: 'escalate' as const, reason: `no model could drive this run; candidate steps are returned for the caller to verify (${(plan as { plannerError?: string }).plannerError})` };
+    return {
+      plan,
+      workflowId: `agent-${Date.now().toString(36)}`,
+      run: { decision, toolCalls: 0, iterations: 0, escalated: true, escalations: [], handoff: true },
+      state,
+    };
+  }
 
   const registry = new Set(tools.map(t => t.name));
   for (const s of plan.steps) if (s.tool) registry.add(s.tool);
@@ -115,6 +127,7 @@ export async function runAgentWorkflow(input: AgentWorkflowInput): Promise<{
       limits: input.limits,
       providers: input.providers,
       guidance: input.guidance,
+      blocker: input.blocker,
       state: { manager: state, workflowId },
     });
     if (store) {
