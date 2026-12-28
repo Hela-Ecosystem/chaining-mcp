@@ -1,12 +1,12 @@
 # HeLa Mitosis: canonical tools
 
-Server version **3.2.0**. Generated from the ecosystem schema catalog; regenerate with `npm run docs:generate -- --servers` in the ecosystem checkout.
+Server version **3.3.0**. Generated from the ecosystem schema catalog; regenerate with `npm run docs:generate -- --servers` in the ecosystem checkout.
 
 With `MITOSIS_EXTERNAL_ORCHESTRATOR` set, only the [passive subset](../README.md#passive-mode-external-orchestrators) is advertised. Only names advertised by `tools/list` are listed here. Older aliases in migration examples are not additional tools. Runtime namespace prefixes are optional and do not change these server-local names.
 
 ## `agent_run` (conditional)
 
-Run a task through the Needle agent runtime: plans with the local model, executes tools via the workflow orchestrator, escalates to OpenRouter only on low confidence or failure. Requires MITOSIS_AGENT_ENABLED=true and a fetched engine (npm run needle:fetch).
+Run a task through the agent runtime: plans with the local Needle model, executes tools via the workflow orchestrator, escalates to OpenRouter on low confidence or failure. With no usable model it executes nothing and returns candidate steps (handoff). MITOSIS_AGENT_ENABLED=false disables it.
 
 ## `analyze_tool_chain_performance`
 
