@@ -96,6 +96,7 @@ describe('completion honesty', () => {
     assert.deepEqual(intentTools('read "release notes.md"'), ['read_file']);
     assert.deepEqual(intentTools('open "https://example.com"'), ['browser_navigate']);
     assert.deepEqual(intentTools('read "settings.json.backup"'), ['read_file']);
+    assert.deepEqual(intentTools('open "browser.log"'), ['read_file']);
   });
 
   test('a call must answer its own clause', () => {

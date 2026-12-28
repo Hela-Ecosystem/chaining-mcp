@@ -46,9 +46,10 @@ export function intentTools(task: string): string[] {
   // Quoted text is data (a query, a message), not the request; a quoted file name still reads as a file.
   const wanted = stripNegated(task.replace(/"([^"\n]*)"|\x60([^\x60\n]*)\x60|“([^”\n]*)”/g, (_span, a, b, c) => {
     const inner: string = a ?? b ?? c;
-    // One token is an operand (path, directory, URL); only phrases are data.
-    if (!/\s/.test(inner)) return inner;
-    return /\.[a-z]\w*$/i.test(inner) ? 'quoted.txt' : 'quoted';
+    // A URL or bare directory name is kept; file names and phrases are data.
+    if (/^https?:\/\/\S+$/i.test(inner)) return inner;
+    if (/\.[a-z]\w*$/i.test(inner)) return 'quoted.txt';
+    return /\s/.test(inner) ? 'quoted' : inner;
   }));
   const tools = [...new Set(TASK_INTENTS.filter((entry) => entry.pattern.test(wanted)).flatMap((entry) => entry.tools))];
   return tools.some((tool) => SHADOWS_READ.has(tool)) ? tools.filter((tool) => tool !== 'read_file') : tools;
