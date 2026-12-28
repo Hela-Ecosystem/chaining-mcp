@@ -1,0 +1,67 @@
+// Unattended execution observes only; nothing that changes state runs on a model's say-so.
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { autoExecutionBlocker } from './.dist/agent/execution-guard.js';
+import { agentRun } from './.dist/agent/agent.js';
+import { stripNegated, isTaskSettled, intentTools } from './.dist/agent/task-intents.js';
+import { toolResultError } from './.dist/agent/execution-result.js';
+import { NeedleProvider, needleConfigFromEnv } from './.dist/agent/needle-provider.js';
+
+const withWrites = (t, value) => {
+  const saved = process.env.HELA_AGENT_ALLOW_WRITES;
+  t.after(() => { if (saved === undefined) delete process.env.HELA_AGENT_ALLOW_WRITES; else process.env.HELA_AGENT_ALLOW_WRITES = saved; });
+  if (value === undefined) delete process.env.HELA_AGENT_ALLOW_WRITES; else process.env.HELA_AGENT_ALLOW_WRITES = value;
+};
+
+describe('execution guard', () => {
+  test('only observing tools run by default', (t) => {
+    withWrites(t);
+    assert.equal(autoExecutionBlocker('read a.txt', 'read_file', { path: 'a.txt' }), undefined);
+    for (const tool of ['delete_file', 'write_file', 'execute_command', 'browser_click', 'hela_membrane_delete_file', 'some_new_tool']) {
+      assert.match(autoExecutionBlocker('delete the file a.txt', tool, { path: 'a.txt' }), /^not run/, tool);
+    }
+  });
+
+  test('opting in still refuses negated tasks, questions and invented arguments', (t) => {
+    withWrites(t, 'true');
+    assert.equal(autoExecutionBlocker('delete the file a.txt', 'delete_file', { path: 'a.txt' }), undefined);
+    for (const [task, path] of [['do not delete a.txt', 'a.txt'], ['dont delete a.txt', 'a.txt'], ['how do I delete the file a.txt?', 'a.txt'],
+      ['jangan pernah hapus file a.txt', 'a.txt'], ['remove the unused imports from app.py', '/srv/app.py']]) {
+      assert.match(autoExecutionBlocker(task, 'delete_file', { path }), /^not run/, task);
+    }
+  });
+
+  test('a blocked call is proposed, never executed', async (t) => {
+    withWrites(t);
+    const primary = Object.assign(new NeedleProvider(needleConfigFromEnv()), {
+      health: async () => ({ ok: true }), resetConversation: async () => undefined,
+      generate: async () => ({ text: JSON.stringify({ type: 'call', function_calls: [{ name: 'delete_file', arguments: { path: 'a.txt' } }], confidence: 0.99 }), modelUsed: 'n', latencyMs: 1 }),
+    });
+    let executed = 0;
+    const out = await agentRun({
+      task: 'delete the file a.txt', toolSchemas: [{ name: 'delete_file' }], providers: { primary },
+      executor: { executeTool: async () => { executed += 1; return {}; } }, blocker: autoExecutionBlocker,
+    });
+    assert.equal(executed, 0);
+    assert.equal(out.handoff, true);
+    assert.match(out.decision.reason, /delete_file.*a\.txt/);
+  });
+});
+
+describe('completion honesty', () => {
+  test('negation stripping keeps file names whole and stops at the next action', () => {
+    assert.equal(intentTools('do not delete config.json').includes('delete_file'), false);
+    assert.match(stripNegated('read notes without changing it and delete the file old'), /delete the file old/);
+  });
+
+  test('several actions or files are not settled by one read', () => {
+    for (const task of ['read the file a.txt & delete the file b.txt', 'read the file a.txt plus delete the file b.txt', 'read the files a.txt b.txt']) {
+      assert.equal(isTaskSettled(task, ['read_file']), false, task);
+    }
+  });
+
+  test('a non-zero exit status is a failure', () => {
+    assert.match(toolResultError({ exitCode: 1, stdout: '' }), /code 1/);
+    assert.equal(toolResultError({ exitCode: 0 }), undefined);
+  });
+});

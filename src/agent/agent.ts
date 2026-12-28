@@ -1,6 +1,7 @@
 import { AgentDecisionSchema, AgentPlanStepSchema, type AgentDecision, type AgentPlan, type ModelProvider, type ModelRequest } from './schemas.js';
 import { NeedleProvider } from './needle-provider.js';
-import { currentTimeTools, rankToolsForTask, scopeToolsForTask, type ToolDecl } from './capability-graph.js';
+import { confidentToolForClause, currentTimeTools, orderCanonicalTools, rankToolsForTask, scopeToolsForTask, type ToolDecl } from './capability-graph.js';
+import { argsGrounded, intentTools, isTaskSettled, READ_ONLY_INTENT_TOOLS, splitClauses, stripNegated } from './task-intents.js';
 import { recallEpisodicMemory, retainWorkflowDecision } from './episodic-retention.js';
 import { OpenRouterProvider } from './openrouter-provider.js';
 import type { AgentStateManager, TerminationReason } from './state.js';
@@ -28,6 +29,8 @@ export interface AgentRunInput {
   /** P1-C4: capability-first routing — scope the planner's tool list to the
    *  task's capabilities. Default off (full catalog, behavior unchanged). */
   capabilityRouting?: boolean;
+  /** Veto for unattended execution; the reason is handed back to the caller. */
+  blocker?: (task: string, tool: string, args: unknown) => string | undefined;
 }
 
 const DEFAULT_LIMITS: AgentLoopLimits = { maxIterations: 8, maxToolCalls: 12, maxExecutionMs: 60000 };
@@ -58,13 +61,13 @@ function looksNative(text: string): boolean {
   }
 }
 
-type NeedleApi = Pick<NeedleProvider, 'isConfident' | 'confidenceOf'> | null;
+type NeedleApi = Pick<NeedleProvider, 'isConfidentFor' | 'confidenceOf'> | null;
 
 /**
  * Translate one raw model output into a strict AgentDecision. Shared by the
  * full loop and the single-step (sequentialthinking) path.
  */
-export function translateNativeDecision(rawText: string, needleApi: NeedleApi): string {
+export function translateNativeDecision(rawText: string, needleApi: NeedleApi, task = ''): string {
   if (!looksNative(rawText)) return rawText;
   try {
     const native = JSON.parse(rawText);
@@ -73,7 +76,7 @@ export function translateNativeDecision(rawText: string, needleApi: NeedleApi): 
       return JSON.stringify({ action: 'complete', result: native.reasoning || calls, reasoning: native.reasoning });
     } else if (!calls.length) {
       return JSON.stringify({ action: 'escalate', reason: 'needle refused: no declared tool serves this request', context: native });
-    } else if (needleApi && !needleApi.isConfident(rawText)) {
+    } else if (needleApi && !needleApi.isConfidentFor(rawText, [calls[0].name]) && !corroborates(task, calls[0])) {
       return JSON.stringify({ action: 'escalate', reason: `needle confidence ${needleApi.confidenceOf(rawText)} below threshold`, context: native });
     }
     return JSON.stringify({ action: 'call_tool', tool: calls[0].name, args: calls[0].arguments || {}, reasoning: native.reasoning });
@@ -81,6 +84,10 @@ export function translateNativeDecision(rawText: string, needleApi: NeedleApi): 
     return rawText;
   }
 }
+
+/** A hesitant call still runs when it only observes, the lexicon names the same tool and it invents no argument. */
+const corroborates = (task: string, call: { name: string; arguments?: unknown }): boolean =>
+  READ_ONLY_INTENT_TOOLS.has(call.name) && intentTools(task).includes(call.name) && argsGrounded(task, call.arguments);
 
 export function parseDecision(rawText: string): AgentDecision {
   const cleaned = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
@@ -111,24 +118,29 @@ function buildObservation(task: string, tools: AgentRunInput['toolSchemas'], his
  * Milestone 2: Needle-first agent loop with OpenRouter escalation.
  * Parses + validates every decision via AgentDecisionSchema; rejects unknown tools.
  */
-export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentDecision; toolCalls: number; iterations: number; escalated: boolean; sessionId?: string; escalations: EscalationRecord[]; handoff?: boolean }> {
+export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentDecision; toolCalls: number; iterations: number; escalated: boolean; sessionId?: string; escalations: EscalationRecord[]; handoff?: boolean; results?: Array<{ tool: string; result: unknown }> }> {
   const limits = { ...DEFAULT_LIMITS, ...input.limits };
   const t0 = Date.now();
   const needle = input.providers?.primary instanceof NeedleProvider
     ? input.providers.primary as NeedleProvider
     : (input.providers?.primary ? null : new NeedleProvider());
   const primary: ModelProvider = needle ?? input.providers!.primary!;
-  const needleApi: Pick<NeedleProvider, 'isConfident' | 'confidenceOf' | 'resetConversation' | 'stopServer'> | null = needle;
+  const needleApi: Pick<NeedleProvider, 'isConfidentFor' | 'confidenceOf' | 'resetConversation' | 'stopServer'> | null = needle;
   const escalation: ModelProvider = input.providers?.escalation ?? new OpenRouterProvider();
   // P1-C4: capability-first scope (falls back to full catalog on no signal).
   const enableCapRouting = input.capabilityRouting ?? (process.env['HELA_CAPABILITY_ROUTING'] !== 'false');
   const clockTools = currentTimeTools(input.toolSchemas, input.task);
   const scope = enableCapRouting && !clockTools ? scopeToolsForTask(input.toolSchemas, input.task, { useEpisodicMemory: true }) : null;
-  const toolSchemas = clockTools ?? (scope?.scoped ? scope.tools : input.toolSchemas);
-  const knownTools = new Set(toolSchemas.map(t => t.name));
+  const toolSchemas = rankToolsForTask(clockTools ?? (scope?.scoped ? scope.tools : input.toolSchemas), input.task);
+  // The engine cannot hold a large catalog; text models can.
+  // Shortlisted from the same pool as the planner, so both see the same candidates.
+  const primaryTools = needle ? shortlistTools(clockTools ?? input.toolSchemas, input.task) : toolSchemas;
+  const knownTools = new Set([...toolSchemas, ...primaryTools].map(t => t.name));
   const history: AgentObservation[] = [];
   let toolCalls = 0;
   let lastSuccessfulCall: string | undefined;
+  const successes = (): Array<{ tool: string; result: unknown }> =>
+    history.flatMap(h => 'tool' in h && !h.error ? [{ tool: h.tool, result: h.result }] : []);
 
   const isPrimary = (p: ModelProvider): boolean => p === primary;
   const esc = new EscalationController(input.escalationPolicy ?? escalationPolicyFromEnv());
@@ -143,12 +155,12 @@ export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentD
   const end = (reason: TerminationReason, detail?: string): void => {
     if (stated && session) try { stated.manager.terminate(session.id, reason, detail); } catch { /* best effort */ }
   };
-  const handoff = (reason: string, iterations: number): { decision: AgentDecision; toolCalls: number; iterations: number; escalated: boolean; sessionId?: string; escalations: EscalationRecord[]; handoff: boolean } => {
+  const handoff = (reason: string, iterations: number): { decision: AgentDecision; toolCalls: number; iterations: number; escalated: boolean; sessionId?: string; escalations: EscalationRecord[]; handoff: boolean; results: Array<{ tool: string; result: unknown }> } => {
     const decision = { action: 'escalate' as const, reason };
     rec({ kind: 'escalation', reason, provider: 'agent-handoff' });
     rec({ kind: 'decision', decision });
     end('escalated', reason);
-    return { decision, toolCalls, iterations, escalated: true, sessionId: session?.id, escalations: esc.trail, handoff: true };
+    return { decision, toolCalls, iterations, escalated: true, sessionId: session?.id, escalations: esc.trail, handoff: true, results: successes() };
   };
   /** Single choke point for every provider switch: budgeted, recorded, one-way.
    *  Auto-detects the escalation provider: when none is configured, hands
@@ -190,7 +202,9 @@ export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentD
     const latest = history.at(-1);
     const prompt = (needleApi && isPrimary(provider) && latest && 'tool' in latest && !latest.error)
       ? `Result of ${latest.tool}: ${compact(latest.result, 400)}\nTask reminder: ${compact(input.task, 200)}`
-      : buildObservation(
+      : needleApi && isPrimary(provider) && !history.length
+        ? stripNegated(input.task).slice(0, 500)
+        : buildObservation(
           input.task,
           toolSchemas,
           history,
@@ -201,7 +215,7 @@ export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentD
       systemPrompt: 'You are Mitosis agent runtime. Output exactly one JSON AgentDecision, no prose: {"action":"call_tool","tool":"...","args":{}} or {"action":"complete","result":...} or {"action":"escalate","reason":"..."} or {"action":"revise","note":"..."}. Call only tools relevant to the task and respect its restrictions. Complete only when you can answer the task. After a failed call, revise, retry, or escalate.',
       signal: input.signal,
       timeoutMs: 8000,
-      tools: toolSchemas.map(t => ({ name: t.name, description: t.description, schema: t.schema })),
+      tools: (isPrimary(provider) ? primaryTools : toolSchemas).map(t => ({ name: t.name, description: t.description, schema: t.schema })),
     };
     let res;
     try {
@@ -226,7 +240,7 @@ export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentD
     // NeedleProvider and to any primary whose output carries the native shape
     // (type + function_calls); confidence gating only when a Needle API exists.
     let rawText = res.text;
-    if (isPrimary(provider)) rawText = translateNativeDecision(rawText, needleApi);
+    if (isPrimary(provider)) rawText = translateNativeDecision(rawText, needleApi, input.task);
     let decision: AgentDecision;
     try {
       decision = parseDecision(rawText);
@@ -293,6 +307,11 @@ export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentD
         rec({ kind: 'revision', note });
         continue;
       }
+      const veto = input.blocker?.(input.task, decision.tool, decision.args);
+      if (veto) {
+        rec({ kind: 'proposed_call', tool: decision.tool, args: decision.args });
+        return handoff(veto, i);
+      }
       if (++toolCalls > limits.maxToolCalls) { end('tool_call_limit'); throw new Error('agent loop: tool call limit exceeded'); }
       rec({ kind: 'tool_call', tool: decision.tool, args: decision.args });
       let result: unknown;
@@ -306,6 +325,15 @@ export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentD
       lastSuccessfulCall = error ? undefined : sig;
       history.push({ tool: decision.tool, args: decision.args, result, error });
       rec({ kind: 'tool_result', tool: decision.tool, result, error });
+      // The engine cannot say "done": after a success it repeats or refuses.
+      // Completion is decided from the task instead, without another turn.
+      if (!error && needle && isPrimary(provider) && isTaskSettled(input.task, history.flatMap(h => 'tool' in h && !h.error && argsGrounded(input.task, h.args) ? [h.tool] : []))) {
+        const done: AgentDecision = { action: 'complete', result: successes() };
+        rec({ kind: 'decision', decision: done });
+        end('completed');
+        retainWorkflowDecision(input.task, successes().map(s => s.tool), { summary: 'completed agent run', escalated: false, errorCount: 0 });
+        return { decision: done, toolCalls, iterations: i, escalated: false, sessionId: session?.id, escalations: esc.trail, results: successes() };
+      }
       if (esc.noteToolResult(!error) && provider !== escalation) {
         try {
           doEscalate('repeated_tool_failure', `${decision.tool}: ${error}`.slice(0, 200));
@@ -347,6 +375,7 @@ export interface AgentStepInput {
   guidance?: string;
   /** P1-C4: capability-first routing (same semantics as agentRun). */
   capabilityRouting?: boolean;
+  blocker?: AgentRunInput['blocker'];
 }
 
 /**
@@ -380,7 +409,7 @@ export async function agentStep(input: AgentStepInput): Promise<{
   const enableStepCapRouting = input.capabilityRouting ?? (process.env['HELA_CAPABILITY_ROUTING'] !== 'false');
   const lastToolFromTail = manager.tail(session.id, 6).reverse().find(t => t.startsWith('call:'))?.replace(/^call:\s*/, '').split('(')[0].trim();
   const stepScope = enableStepCapRouting ? scopeToolsForTask(input.tools, input.task, { previousTool: lastToolFromTail, useEpisodicMemory: true }) : null;
-  const stepTools = stepScope && stepScope.scoped ? stepScope.tools : input.tools;
+  const stepTools = rankToolsForTask(stepScope && stepScope.scoped ? stepScope.tools : input.tools, input.task);
   const knownTools = new Set(stepTools.map(t => t.name));
   const tail = manager.tail(session.id, 6);
   const guide = input.guidance && tail.length <= 1 ? `\n\nGuidance:\n${input.guidance}` : '';
@@ -388,9 +417,11 @@ export async function agentStep(input: AgentStepInput): Promise<{
     ? `Task: ${compact(input.task, 300)}\n\nTools:\n${stepTools.slice(0, 20).map(t => `- ${t.name}`).join('\n')}\n\nSo far:\n${tail.join('\n')}${guide}`
     : `Task: ${compact(input.task, 300)}${guide}`;
 
+  const primaryTools = needleApi ? shortlistTools(stepTools, input.task) : stepTools;
+  const primaryPrompt = needleApi ? stripNegated(input.observation || input.task).slice(0, 500) : prompt;
+
   let provider: ModelProvider = primary;
   let escalated = false;
-  let handoff = false;
   let rawText: string;
   let error: string | undefined;
   const defaultEscalation = !input.providers?.escalation;
@@ -398,15 +429,16 @@ export async function agentStep(input: AgentStepInput): Promise<{
   const decisionSystem = 'You are Mitosis agent runtime. Output exactly one JSON AgentDecision, no prose: {"action":"call_tool","tool":"...","args":{}} or {"action":"complete","result":...} or {"action":"escalate","reason":"..."} or {"action":"revise","note":"..."}.';
   const handoffOutcome = (reason: string) => {
     rec({ kind: 'escalation', reason, provider: 'agent-handoff' });
-    try { manager.terminate(session.id, 'escalated', reason); } catch { /* best effort */ }
+    // The session stays open: without a model the caller does the thinking and
+    // keeps recording thoughts against it.
     return { sessionId: session.id, decision: { action: 'escalate' as const, reason }, error: reason, escalated: true, handoff: true, stats: manager.stats(session.id), tail: manager.tail(session.id, 6) };
   };
   try {
     const res = await provider.generate({
-      prompt, signal: input.signal, timeoutMs: 15000, systemPrompt: decisionSystem,
-      tools: stepTools.map(t => ({ name: t.name, description: t.description, schema: t.schema })),
+      prompt: primaryPrompt, signal: input.signal, timeoutMs: 15000, systemPrompt: decisionSystem,
+      tools: primaryTools.map(t => ({ name: t.name, description: t.description, schema: t.schema })),
     });
-    rawText = translateNativeDecision(res.text, needleApi);
+    rawText = translateNativeDecision(res.text, needleApi, input.task);
     // Needle succeeded but refused / low-confidence / malformed: the escalate
     // decision means hand the SAME turn to the escalation provider, not just
     // record it. Auto-detected: with no provider key configured we hand
@@ -421,7 +453,6 @@ export async function agentStep(input: AgentStepInput): Promise<{
           rec({ kind: 'escalation', reason: e.reason || 'needle escalated', provider: 'escalation' });
           if (!escalationUsable) {
             // Auto-detected: no provider key → hand control to the calling agent.
-            handoff = true;
             return handoffOutcome(`no escalation provider configured (auto-detected none); handing control to the calling agent (needle escalated${e.reason ? ': ' + e.reason : ''})`);
           }
           provider = escalation;
@@ -445,14 +476,17 @@ export async function agentStep(input: AgentStepInput): Promise<{
     // Single budgeted escalation hop, then surface the outcome. Auto-detected:
     // with no provider key we hand control back instead of a dead-end call.
     if (!escalationUsable) {
-      handoff = true;
       return handoffOutcome(`no escalation provider configured (auto-detected none); handing control to the calling agent (primary failed: ${e instanceof Error ? e.message : String(e)})`);
     }
     provider = escalation;
     escalated = true;
     rec({ kind: 'escalation', reason: 'primary provider failed', provider: 'escalation' });
-    const res = await provider.generate({ prompt, signal: input.signal, timeoutMs: 20000, systemPrompt: decisionSystem });
-    rawText = res.text;
+    try {
+      rawText = (await provider.generate({ prompt, signal: input.signal, timeoutMs: 20000, systemPrompt: decisionSystem })).text;
+    } catch (fallbackError) {
+      input.signal?.throwIfAborted();
+      return handoffOutcome(`escalation failed (${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}) after primary failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
   } finally {
     (primary as Partial<NeedleProvider>).stopServer?.();
   }
@@ -482,6 +516,8 @@ export async function agentStep(input: AgentStepInput): Promise<{
     if (!knownTools.has(decision.tool)) {
       error = `tool '${decision.tool}' is not in the agent tool registry`;
       rec({ kind: 'rejected_tool', tool: decision.tool });
+    } else if (input.execute && input.executor && (error = input.blocker?.(input.task, decision.tool, decision.args))) {
+      rec({ kind: 'proposed_call', tool: decision.tool, args: decision.args });
     } else if (input.execute && input.executor) {
       rec({ kind: 'tool_call', tool: decision.tool, args: decision.args });
       try {
@@ -530,6 +566,43 @@ const MAX_ESCALATION_PLAN_TOOLS = 30;
 const MAX_PLAN_STEPS = 6;
 const escalationStepSchema = AgentPlanStepSchema.pick({ task: true, tool: true, recommendedCategory: true });
 
+const MAX_TOOLS_PER_CLAUSE = 2;
+
+/**
+ * What the engine is offered. When every clause states an intent the catalog
+ * can serve, only those tools are declared and the engine just fills arguments;
+ * otherwise the best MAX_NEEDLE_PLAN_TOOLS, keeping some for every clause.
+ */
+export function shortlistTools<T extends ToolDecl>(tools: T[], task: string): T[] {
+  const wanted = stripNegated(task);
+  const allowed = orderCanonicalTools(tools, wanted, true);
+  const clauses = splitClauses(wanted);
+  const stated = clauses.map(clause => intentTools(clause).flatMap(name => allowed.find(t => t.name === name) ?? []).slice(0, 1));
+  if (stated.length && stated.every(found => found.length)) return [...new Set(stated.flat())];
+  if (tools.length <= MAX_NEEDLE_PLAN_TOOLS) return tools;
+  const perClause = clauses.length > 1
+    ? clauses.flatMap(clause => rankToolsForTask(allowed, clause).slice(0, MAX_TOOLS_PER_CLAUSE))
+    : [];
+  return [...new Set([...perClause, ...rankToolsForTask(allowed, wanted)])].slice(0, MAX_NEEDLE_PLAN_TOOLS);
+}
+
+/**
+ * No-model planner: one registry tool per clause that clearly names one, in
+ * order, with no arguments and no confidence. A candidate list, never executed.
+ */
+export function planLexically(task: string, toolDecls: ToolDecl[]): AgentPlan & PlanProvenance {
+  const allowed = orderCanonicalTools(toolDecls, task, true);
+  const clauses = splitClauses(stripNegated(task));
+  const steps: AgentPlan['steps'] = [];
+  for (const clause of clauses) {
+    const tool = confidentToolForClause(allowed, clause);
+    if (!tool || steps.length === MAX_PLAN_STEPS) continue;
+    const step = steps.length + 1;
+    steps.push({ step, task: clause, tool: planToolName(tool.name, tool.server), dependsOn: step > 1 ? [step - 1] : [] });
+  }
+  return { task, steps, source: 'lexical', omittedSteps: clauses.length - steps.length || undefined };
+}
+
 /** Single-shot planner: one bare-task turn with real tools declared; the
  *  model emits the whole chain as function_calls. No confidence gate —
  *  planning has no side effects and multi-call chains calibrate low. */
@@ -538,35 +611,40 @@ async function planWithNeedle(
   task: string,
   toolDecls: ToolDecl[],
   signal?: AbortSignal,
-  guidance?: string,
 ): Promise<AgentPlan & PlanProvenance> {
-  const tools = toolDecls.map(t => ({ name: planToolName(t.name, t.server), description: t.description || t.name, schema: t.schema }));
-  const known = new Set(tools.map(t => t.name));
+  // Bare names calibrate far better than cell-prefixed addresses; prefix only on a collision.
+  const count = new Map<string, number>();
+  for (const t of toolDecls) count.set(t.name, (count.get(t.name) ?? 0) + 1);
+  const declared = new Map(toolDecls.map(t => [count.get(t.name)! > 1 ? planToolName(t.name, t.server) : t.name, t]));
+  const tools = [...declared].map(([name, t]) => ({ name, description: t.description || t.name, schema: t.schema }));
+  const resolve = (name: string): string | undefined => {
+    const hit = declared.get(name) ?? toolDecls.find(t => planToolName(t.name, t.server) === name);
+    return hit && planToolName(hit.name, hit.server);
+  };
   const failures = new Set<string>();
-  const combined = [guidance, recallEpisodicMemory(task)].filter(Boolean).join('\n');
-  const prompt = combined ? `${task.slice(0, 500)}\n\nGuidance:\n${combined}` : task.slice(0, 500);
   try {
-    // Small model + single-shot chains occasionally emit truncated JSON or an
-    // empty refusal; one transparent retry smooths the stochastic tail before
-    // falling back to OpenRouter.
+    // Truncated JSON is occasionally transient; an empty plan is deterministic, so only errors retry.
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         signal?.throwIfAborted();
-        const res = await needle.generate({ prompt, signal, tools });
+        const res = await needle.generate({ prompt: stripNegated(task).slice(0, 500), signal, tools });
         const native = JSON.parse(res.text);
         const proposed: Array<{ name: string; arguments?: unknown } | null> = native.function_calls ?? [];
         if (!Array.isArray(proposed)) throw new Error('needle returned invalid function calls');
         const calls = proposed
-          .filter((c): c is { name: string; arguments?: unknown } => c !== null && known.has(c.name))
+          .flatMap(c => {
+            const tool = c && resolve(c.name);
+            return c && tool ? [{ tool, arguments: c.arguments }] : [];
+          })
           .slice(0, MAX_PLAN_STEPS);
         if (!calls.length) {
           failures.add('needle produced no plan steps with a declared tool');
-          continue;
+          break;
         }
         const rawSteps = calls.map((c, i) => ({
           step: i + 1,
-          task: describeArgs(c.name, c.arguments),
-          tool: c.name,
+          task: describeArgs(c.tool, c.arguments),
+          tool: c.tool,
           args: c.arguments,
         }));
         return {
@@ -625,7 +703,9 @@ export async function planTask(
   signal?: AbortSignal,
   providers?: { primary?: NeedleProvider; escalation?: ModelProvider },
   toolDecls: ToolDecl[] = [],
-  guidance?: string,
+  // Accepted for compatibility and deliberately unused: it derails the engine, and
+  // memory-derived context must not leave the machine with the planning prompt.
+  _guidance?: string,
 ): Promise<AgentPlan & PlanProvenance> {
   signal?.throwIfAborted();
   const clockTools = currentTimeTools(toolDecls, task);
@@ -634,12 +714,8 @@ export async function planTask(
 
   let plannerError: string | undefined;
   if (providers?.primary || process.env.MITOSIS_AGENT_ENABLED?.toLowerCase() !== 'false') {
-    const candidates = available.length > MAX_NEEDLE_PLAN_TOOLS
-      ? scopeToolsForTask(available, task, { useEpisodicMemory: true }).tools
-      : available;
-    const shortlist = rankToolsForTask(candidates, task).slice(0, MAX_NEEDLE_PLAN_TOOLS);
     try {
-      return await planWithNeedle(providers?.primary ?? new NeedleProvider(), task, shortlist, signal, guidance);
+      return await planWithNeedle(providers?.primary ?? new NeedleProvider(), task, shortlistTools(available, task), signal);
     } catch (e) {
       signal?.throwIfAborted();
       plannerError = e instanceof Error ? e.message : String(e);
@@ -647,33 +723,45 @@ export async function planTask(
   }
 
   const escalation = providers?.escalation ?? new OpenRouterProvider();
-  const tools = rankToolsForTask(available, task).slice(0, MAX_ESCALATION_PLAN_TOOLS)
-    .map(t => ({ name: planToolName(t.name, t.server), description: compact(t.description || t.name, 160) }));
-  const known = new Set(tools.map(t => t.name));
-  try {
-    const res = await escalation.generate({
-      prompt: `Plan up to ${MAX_PLAN_STEPS} ordered steps as a JSON array [{"task":"...","tool":"exact_name_from_list","recommendedCategory":"..."}]. Each step must use one exact name from Tools. Omit tasks that have no matching tool.\nTask: ${task}\nTools:\n${tools.map(t => `- ${t.name}: ${t.description}`).join('\n')}`,
-      systemPrompt: 'You are a task decomposition engine. Output valid JSON only, no fences.',
-      signal,
-    });
-    const cleaned = res.text.replace(/```json/g, '').replace(/```/g, '').trim();
-    const proposed: unknown = cleaned ? JSON.parse(cleaned) : [];
-    if (!Array.isArray(proposed)) throw new Error('expected a JSON array');
-    const steps: AgentPlan['steps'] = [];
-    for (const entry of proposed) {
-      const parsed = escalationStepSchema.safeParse(entry);
-      if (!parsed.success || !known.has(parsed.data.tool)) continue;
-      const previous = steps.length;
-      steps.push({ ...parsed.data, step: previous + 1, dependsOn: previous ? [previous] : [] });
-      if (steps.length === MAX_PLAN_STEPS) break;
+  let escalationError: string;
+  // A model that answered "nothing fits" is not overruled by a keyword match.
+  let judged = false;
+  {
+    const tools = rankToolsForTask(available, task).slice(0, MAX_ESCALATION_PLAN_TOOLS)
+      .map(t => ({ name: planToolName(t.name, t.server), description: compact(t.description || t.name, 160) }));
+    const known = new Set(tools.map(t => t.name));
+    try {
+      const res = await escalation.generate({
+        prompt: `Plan up to ${MAX_PLAN_STEPS} ordered steps as a JSON array [{"task":"...","tool":"exact_name_from_list","recommendedCategory":"..."}]. Each step must use one exact name from Tools. Omit tasks that have no matching tool.\nTask: ${task}\nTools:\n${tools.map(t => `- ${t.name}: ${t.description}`).join('\n')}`,
+        systemPrompt: 'You are a task decomposition engine. Output valid JSON only, no fences.',
+        signal,
+      });
+      const cleaned = res.text.replace(/```json/g, '').replace(/```/g, '').trim();
+      const proposed: unknown = cleaned ? JSON.parse(cleaned) : [];
+      if (!Array.isArray(proposed)) throw new Error('expected a JSON array');
+      judged = true;
+      const steps: AgentPlan['steps'] = [];
+      for (const entry of proposed) {
+        const parsed = escalationStepSchema.safeParse(entry);
+        if (!parsed.success || !known.has(parsed.data.tool)) continue;
+        const previous = steps.length;
+        steps.push({ ...parsed.data, step: previous + 1, dependsOn: previous ? [previous] : [] });
+        if (steps.length === MAX_PLAN_STEPS) break;
+      }
+      if (!steps.length) throw new Error('no registry-backed plan steps');
+      return {
+        task, steps, source: escalation.metadata().name, plannerError,
+        omittedSteps: proposed.length - steps.length || undefined,
+      };
+    } catch (e) {
+      signal?.throwIfAborted();
+      escalationError = e instanceof Error ? e.message : String(e);
     }
-    if (!steps.length) throw new Error('no registry-backed plan steps');
-    return {
-      task, steps, source: escalation.metadata().name, plannerError,
-      omittedSteps: proposed.length - steps.length || undefined,
-    };
-  } catch (e) {
-    signal?.throwIfAborted();
-    throw new PlannerError(`Escalation failed: ${e instanceof Error ? e.message : String(e)}`, plannerError);
   }
+
+  const lexical = judged ? undefined : planLexically(task, available);
+  if (!lexical?.steps.length) {
+    throw new PlannerError(`Escalation failed: ${escalationError}`, plannerError);
+  }
+  return { ...lexical, plannerError: [plannerError, escalationError].filter(Boolean).join('; ') };
 }

@@ -1,4 +1,29 @@
 # Changelog
+## [3.3.0] - 2026-12-28
+
+### Fixed
+- A non-executable Needle engine crashed the whole cell (unhandled spawn error).
+- Needle was given prefixed names, full descriptions, full schemas, guidance and a JSON system prompt; tool selection on the 300-tool catalog mostly failed. It now receives the bare task and compact tool declarations.
+- The agent loop sent the whole catalog to the engine, timing out its startup, and never reached `complete`; it now shortlists and settles single-intent tasks deterministically. Handoffs keep the results of tools already run.
+- `MITOSIS_AGENT_ENABLED=false` still spawned Needle in `sequentialthinking` and timed out after 10s.
+- A timed-out call kept executing tools in the background.
+- `agent_run` and `sequentialthinking` could not execute any tool owned by another cell (`Unknown tool`). They now route through the runtime.
+- Unattended execution is read-only: a call that can change state is returned as a proposal. `HELA_AGENT_ALLOW_WRITES=true` opts in, and still refuses negated tasks, questions and arguments not present in the task.
+- A non-zero exit status now counts as a failed tool call.
+- Cancelling a call during engine startup stops the engine.
+- The execution gate applies the per-family confidence thresholds; a hesitant call runs only if it is read-only, matches a stated intent and invents no argument.
+- Forbidden clauses ("do not delete ...") no longer reach Needle or the shortlist.
+- Engine enablement checked the gen-2 file name; the SIGKILL fallback never fired.
+
+### Changed
+- Recalled memory and prompt guidance are no longer put into Needle's prompt.
+- `agent_run` with no engine but an LLM key now runs on the LLM instead of refusing.
+
+### Added
+- Without Needle or an LLM, planner tools return a labelled keyword match (`source: lexical`, English and Indonesian) instead of failing; it is never executed.
+- `sequentialthinking` keeps a session usable without any model.
+- `scripts/bench-catalog.mjs`: planner battery against the real catalog.
+
 ## [3.2.0] - 2026-11-27
 
 ### Added

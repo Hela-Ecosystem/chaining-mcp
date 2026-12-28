@@ -7,7 +7,7 @@ import { orchestratorMode } from '../config/orchestrator-mode.js';
  * with MITOSIS_AGENT_ENABLED=false. No model env vars required.
  */
 export function bundledEnginePath(): string {
-  const exe = process.platform === 'win32' ? 'needle.exe' : 'needle';
+  const exe = process.platform === 'win32' ? 'needle.exe' : process.env.NEEDLE_GENERATION === '2' ? 'needle' : 'needle3';
   return process.env.NEEDLE_ENGINE_PATH || `assets/needle/${exe}`;
 }
 
@@ -47,9 +47,8 @@ export function agentStatus(): {
   useServer: boolean;
   escalation: { enabled: boolean; provider: string; maxEscalations: number; repeatedFailureThreshold: number; hasKey: boolean };
 } {
-  const exe = process.platform === 'win32' ? 'needle.exe' : 'needle';
   const enginePath = bundledEnginePath();
-  const modelPath = process.env.NEEDLE_MODEL_PATH || 'assets/needle/needle2.cact';
+  const modelPath = process.env.NEEDLE_MODEL_PATH || `assets/needle/needle${process.env.NEEDLE_GENERATION === '2' ? '2' : '3'}.cact`;
   return {
     enabled: isAgentEnabled(),
     provider: process.env.MITOSIS_AGENT_PROVIDER || 'needle',

@@ -73,15 +73,17 @@ export class ChainingMCPServer {
     );
 
     this.workflowOrchestrator.setTransport(async (serverName, toolName, parameters, signal) => {
-      const isLocal = LOCAL_SERVERS.has(serverName);
-      const prefix = isLocal ? 'hela_mitosis_' : `${serverName.replace(/-/g, '_')}_`;
-      const name = toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName;
+      const owner = serverName === 'local' ? this.ownerOfTool(toolName) : undefined;
+      const server = owner?.server ?? serverName;
+      const isLocal = LOCAL_SERVERS.has(server);
+      const prefix = isLocal ? 'hela_mitosis_' : `${server.replace(/-/g, '_')}_`;
+      const name = owner?.name ?? (toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName);
       if (NON_REENTRANT.has(name)) {
         throw new Error(`tool '${name}' is not re-entrant inside workflows`);
       }
       if (!isLocal) {
-        if (!runtimeTransport) throw new Error(`No runtime transport bound for server '${serverName}': HELA_RUNTIME_URL is not set. The HeLa runtime sets it when it hosts Mitosis (hela-runtime >= 1.4.3); when running Mitosis standalone, set it to the runtime's Streamable HTTP endpoint (e.g. http://127.0.0.1:8787/mcp) so cross-cell steps can run`);
-        return runtimeTransport(serverName, name, parameters, signal);
+        if (!runtimeTransport) throw new Error(`No runtime transport bound for server '${server}': HELA_RUNTIME_URL is not set. The HeLa runtime sets it when it hosts Mitosis (hela-runtime >= 1.4.3); when running Mitosis standalone, set it to the runtime's Streamable HTTP endpoint (e.g. http://127.0.0.1:8787/mcp) so cross-cell steps can run`);
+        return runtimeTransport(server, name, parameters, signal);
       }
       if (!LOCAL_TOOLS.has(name)) throw new Error(`Unknown tool: ${name}`);
       return this.requestHandlers.handleToolCall(name, parameters, signal);
@@ -92,6 +94,19 @@ export class ChainingMCPServer {
 
     // Initialize MCP server
     this.server = this.createMcpServer();
+  }
+
+  /**
+   * The agent loop and sequentialthinking address tools by name only. Find the
+   * cell that owns a non-local one in the discovered catalog.
+   */
+  private ownerOfTool(toolName: string): { server: string; name: string } | undefined {
+    const bare = toolName.replace(/^hela_mitosis_/, '');
+    if (LOCAL_TOOLS.has(bare)) return undefined;
+    const owners = this.discovery.getTools().filter(t => !LOCAL_SERVERS.has(t.serverName)
+      && (t.name === toolName || `${t.serverName.replace(/-/g, '_')}_${t.name}` === toolName));
+    if (owners.length > 1) throw new Error(`Tool '${toolName}' exists on several cells (${owners.map(t => t.serverName).join(', ')}); use the cell-prefixed name`);
+    return owners[0] && { server: owners[0].serverName, name: owners[0].name };
   }
 
   public createMcpServer(): Server {

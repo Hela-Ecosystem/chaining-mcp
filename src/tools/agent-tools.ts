@@ -4,7 +4,7 @@ import { Tool } from '@modelcontextprotocol/sdk/types.js';
 export const agentTools: Tool[] = [
   {
     name: 'agent_run',
-    description: 'Run a task through the Needle agent runtime: plans with the local model, executes tools via the workflow orchestrator, escalates to OpenRouter only on low confidence or failure. Requires MITOSIS_AGENT_ENABLED=true and a fetched engine (npm run needle:fetch).',
+    description: 'Run a task through the agent runtime: plans with the local Needle model, executes tools via the workflow orchestrator, escalates to OpenRouter on low confidence or failure. With no usable model it executes nothing and returns candidate steps (handoff). MITOSIS_AGENT_ENABLED=false disables it.',
     inputSchema: {
       type: 'object',
       properties: {

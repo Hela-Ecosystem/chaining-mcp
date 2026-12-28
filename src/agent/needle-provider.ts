@@ -147,6 +147,40 @@ function fail(code: string, msg: string, retryable = false): never {
   throw e;
 }
 
+const MAX_DESCRIPTION_CHARS = 100;
+const MAX_OPTIONAL_PARAMS = 3;
+
+type JsonSchema = { type?: string; description?: string; enum?: unknown[]; items?: unknown; properties?: Record<string, JsonSchema>; required?: string[] };
+
+/**
+ * The engine is a tiny function-calling model: full ecosystem schemas cost
+ * seconds of prefill and dilute its confidence. Keep one sentence of
+ * description and the required parameters (or the first few optional ones).
+ */
+export function compactToolForNeedle(tool: { name: string; description?: string; schema?: unknown }) {
+  const schema = (tool.schema ?? {}) as JsonSchema;
+  const properties = schema.properties ?? {};
+  const required = (schema.required ?? []).filter((key) => key in properties);
+  const keys = required.length ? required : Object.keys(properties).slice(0, MAX_OPTIONAL_PARAMS);
+  return {
+    name: tool.name,
+    description: (tool.description || tool.name).split(/(?<=\.)\s/)[0].slice(0, MAX_DESCRIPTION_CHARS),
+    parameters: {
+      type: 'object',
+      properties: Object.fromEntries(keys.map((key) => {
+        const { type, description, enum: values, items } = properties[key];
+        return [key, {
+          type: type ?? 'string',
+          ...(description ? { description: description.slice(0, 80) } : {}),
+          ...(values ? { enum: values } : {}),
+          ...(items ? { items } : {}),
+        }];
+      })),
+      required,
+    },
+  };
+}
+
 /**
  * Needle provider: spawns the bundled CLI one-shot
  * (`needle --model weights.cact --tools tools.json --prompt "..."`), parses
@@ -198,13 +232,16 @@ export class NeedleProvider implements ModelProvider {
     });
   }
 
+  /** The engine takes the bare task: req.systemPrompt is for text models and measurably wrecks tool selection here. */
   async generate(req: ModelRequest): Promise<ModelResponse> {
     const t0 = Date.now();
+    req.signal?.throwIfAborted();
+    if (!this.config.enabled) fail('MODEL_UNAVAILABLE', 'needle disabled by MITOSIS_AGENT_ENABLED=false');
     if (!existsSync(this.config.enginePath)) fail('MODEL_UNAVAILABLE', `needle engine not found at ${this.config.enginePath}; run npm run needle:fetch`);
-    const tools = (req.tools || []).map(t => ({ name: t.name, description: t.description || t.name, parameters: t.schema || { type: 'object' } }));
+    const tools = (req.tools || []).map(compactToolForNeedle);
     if (this.config.useServer) {
-      await this.ensureServer(tools);
-      const parsed = await this.postJson('/complete', { input: req.systemPrompt ? `${req.systemPrompt}\n\n${req.prompt}` : req.prompt });
+      await this.ensureServer(tools, req.signal);
+      const parsed = await this.postJson('/complete', { input: req.prompt }, req.signal);
       return { text: JSON.stringify(parsed), modelUsed: `needle${this.config.generation}:server:${this.activePort}`, latencyMs: Date.now() - t0 };
     }
     return this.generateOneShot(tools, req, t0);
@@ -215,17 +252,10 @@ export class NeedleProvider implements ModelProvider {
     writeFileSync(toolsFile, JSON.stringify(tools));
     const args = [...this.modelArgs(), '--tools', toolsFile, '--prompt', req.prompt];
     if (this.config.toolIndexPath) args.push('--tool-index', this.config.toolIndexPath);
-    let tempSystemFile: string | undefined;
-    if (req.systemPrompt) {
-      tempSystemFile = join(tmpdir(), `needle-sys-${Date.now()}-${Math.floor(Math.random() * 1e6)}.txt`);
-      writeFileSync(tempSystemFile, req.systemPrompt);
-      args.push('--system', tempSystemFile);
-    } else if (this.config.systemPath && existsSync(this.config.systemPath)) {
-      args.push('--system', this.config.systemPath);
-    }
+    if (this.config.systemPath && existsSync(this.config.systemPath)) args.push('--system', this.config.systemPath);
     try {
       const stdout = await new Promise<string>((resolve, reject) => {
-        execFile(this.config.enginePath, args, { timeout: req.timeoutMs || this.config.timeoutMs, maxBuffer: 4 * 1024 * 1024, env: this.spawnEnv() }, (err, out, stderr) => {
+        execFile(this.config.enginePath, args, { timeout: req.timeoutMs || this.config.timeoutMs, signal: req.signal, maxBuffer: 4 * 1024 * 1024, env: this.spawnEnv() }, (err, out, stderr) => {
           if (err) reject(Object.assign(new Error(`needle exec failed: ${String(stderr || err.message).slice(0, 300)}`), { code: 'code' in err ? err.code : undefined }));
           else resolve(String(out));
         });
@@ -239,9 +269,6 @@ export class NeedleProvider implements ModelProvider {
       throw new Error('unreachable');
     } finally {
       try { unlinkSync(toolsFile); } catch { /* best effort */ }
-      if (tempSystemFile) {
-        try { unlinkSync(tempSystemFile); } catch { /* best effort */ }
-      }
     }
   }
 
@@ -266,7 +293,7 @@ export class NeedleProvider implements ModelProvider {
   }
 
   /** Persistent `--serve` mode: one engine process per toolset, HTTP loopback. */
-  private async ensureServer(tools: unknown[]): Promise<void> {
+  private async ensureServer(tools: unknown[], signal?: AbortSignal): Promise<void> {
     // P0-B5: fingerprint over name+schema+description (not length:name) so
     // stale indexes from edited descriptions can never be reused.
     const hash = fingerprintTools(tools as Array<{ name: string; description?: string; parameters?: unknown }>);
@@ -282,20 +309,35 @@ export class NeedleProvider implements ModelProvider {
     if (this.config.toolIndexPath) args.push('--tool-index', this.config.toolIndexPath);
     this.server = spawn(this.config.enginePath, args, { stdio: ['ignore', 'pipe', 'pipe'], env: this.spawnEnv() });
     this.serverToolsHash = hash;
-    for (let i = 0; i < 40; i++) {
-      if (this.server.killed || this.server.exitCode !== null) throw new Error('needle server exited during startup');
-      try { await this.postJson('/reset', {}); return; } catch { await new Promise(r => setTimeout(r, 250)); }
+    // Without a listener a spawn failure (EACCES, ENOEXEC) is an uncaught
+    // 'error' event that takes the whole cell down.
+    let spawnError: Error | undefined;
+    this.server.on('error', (error) => { spawnError = error; });
+    // Startup embeds every tool, so it scales with the toolset and the host.
+    const port = this.activePort;
+    const deadline = Date.now() + this.config.timeoutMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        this.stopServer();
+        signal.throwIfAborted();
+      }
+      if (spawnError || this.server.exitCode !== null || this.server.signalCode !== null) {
+        this.stopServer();
+        throw new Error(`needle server failed to start${spawnError ? `: ${spawnError.message}` : ''}`);
+      }
+      try { await this.postJson('/reset', {}, signal); return; } catch { await new Promise(r => setTimeout(r, 100)); }
     }
     this.stopServer();
-    throw new Error('needle server not responding on port ' + this.activePort);
+    throw new Error(`needle server not responding on port ${port} after ${this.config.timeoutMs}ms`);
   }
 
-  private postJson(path: string, body: unknown, retried = false): Promise<unknown> {
+  private postJson(path: string, body: unknown, signal?: AbortSignal, retried = false): Promise<unknown> {
     const data = JSON.stringify(body);
     return new Promise((resolve, reject) => {
       const req = httpRequest({
         host: '127.0.0.1', port: this.activePort ?? this.config.servePort, path, method: 'POST',
         agent: false,
+        signal,
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), 'Connection': 'close' },
         timeout: this.config.timeoutMs,
       }, (res) => {
@@ -305,7 +347,7 @@ export class NeedleProvider implements ModelProvider {
       });
       req.on('error', (e) => {
         // Engine closes idle keep-alive sockets; retry once on a fresh connection.
-        if (!retried && /socket hang up|ECONNRESET/.test(e.message)) this.postJson(path, body, true).then(resolve, reject);
+        if (!retried && /socket hang up|ECONNRESET/.test(e.message)) this.postJson(path, body, signal, true).then(resolve, reject);
         else reject(e);
       });
       req.on('timeout', () => { req.destroy(new Error('needle server request timeout')); });
@@ -323,7 +365,8 @@ export class NeedleProvider implements ModelProvider {
     const proc = this.server;
     try { proc?.kill(); } catch { /* best effort */ }
     // SIGKILL fallback so a wedged engine can never linger and hold its port.
-    if (proc && !proc.killed) {
+    // `killed` only says a signal was sent; exit state says whether it worked.
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
       const t = setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* best effort */ } }, 2000);
       t.unref?.();
     }

@@ -18,6 +18,9 @@ export function toolResultError(result: unknown): string | undefined {
   const payload = result as Record<string, unknown>;
   const detail = errorMessage(payload.error);
   if (detail) return detail;
+  // Shell tools report failure only through the exit status.
+  const exit = payload.exitCode ?? payload.exit_code;
+  if (typeof exit === 'number' && exit !== 0) return `command exited with code ${exit}`;
 
   if ('structuredContent' in payload) {
     const error = toolResultError(payload.structuredContent);

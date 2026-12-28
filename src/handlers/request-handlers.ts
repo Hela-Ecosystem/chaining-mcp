@@ -9,11 +9,12 @@ import { AwesomeCopilotIntegration, LOCAL_FALLBACK_NOTICE } from '../integration
 import { WorkflowOrchestrator } from '../managers/workflow-orchestrator.js';
 import { LLMManager } from '../managers/llm-manager.js';
 import { runAgentWorkflow } from '../agent/workflow.js';
-import { isAgentEnabled, escalationProviderAvailable, detectedEscalationProvider } from '../agent/diagnostics.js';
+import { escalationProviderAvailable, detectedEscalationProvider } from '../agent/diagnostics.js';
 import { buildGuidance, buildSkillGuidance } from '../agent/guidance.js';
 import { sharedSkills, type SkillDetail } from '../skills/skill-discovery.js';
 import { MCP_SERVER_VERSION } from '../version.js';
 import { currentTimeTools } from '../agent/capability-graph.js';
+import { autoExecutionBlocker } from '../agent/execution-guard.js';
 import { timeManagementTools } from '../tools/time-management-tools.js';
 import { ToolInfo, WorkflowOrchestratorSchema } from '../types.js';
 
@@ -81,24 +82,30 @@ export class RequestHandlers {
     const modelBacked = name === 'agent_run' || name === 'brainstorming' ||
       name === 'analyze_with_sequential_thinking' || name === 'suggest_skill_chain' ||
       name === 'llm_suggest_route' || name === 'generate_route_suggestions' || name === 'llm_decompose_task' ||
-      (name === 'sequentialthinking' && isAgentEnabled());
+      name === 'sequentialthinking';
     const timeoutMs = modelBacked
       ? Math.min(Number(args?.maxExecutionMs) || 90000, 300000)
       : defaultMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
+    // A call that has been answered with a timeout must not keep executing tools.
+    const call = new AbortController();
     try {
       signal?.throwIfAborted();
       if (name === 'workflow_orchestrator') {
         return await this.handleSequentialThinkingTool(name, args, signal, defaultMs);
       }
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Tool '${name}' execution timed out after ${timeoutMs}ms`)), timeoutMs);
-        onAbort = () => reject(signal?.reason);
+        timer = setTimeout(() => {
+          const error = new Error(`Tool '${name}' execution timed out after ${timeoutMs}ms`);
+          reject(error);
+          call.abort(error);
+        }, timeoutMs);
+        onAbort = () => { reject(signal?.reason); call.abort(signal?.reason); };
         signal?.addEventListener('abort', onAbort, { once: true });
       });
       return await Promise.race([
-        this.executeTool(name, args || {}),
+        this.executeTool(name, args || {}, call.signal),
         timeoutPromise
       ]);
     } catch (error) {
@@ -113,10 +120,10 @@ export class RequestHandlers {
     }
   }
 
-  private async executeTool(name: string, args: any): Promise<any> {
+  private async executeTool(name: string, args: any, signal?: AbortSignal): Promise<any> {
     // Core Chaining Tools
     if (['list_mcp_servers', 'analyze_tools', 'generate_route_suggestions', 'analyze_with_sequential_thinking', 'get_tool_chain_analysis', 'sequentialthinking'].includes(name)) {
-      return await this.handleCoreChainingTool(name, args);
+      return await this.handleCoreChainingTool(name, args, signal);
     }
 
     // Route Awesome Copilot Tools
@@ -136,12 +143,12 @@ export class RequestHandlers {
 
     // Agent Runtime Tools (Milestone 8)
     if (['agent_run', 'workflow_status', 'workflow_cancel'].includes(name)) {
-      return await this.handleAgentTool(name, args);
+      return await this.handleAgentTool(name, args, signal);
     }
 
     // Skills Management Tools
     if (['list_skills', 'search_skills', 'get_skill', 'suggest_skill_chain'].includes(name)) {
-      return await this.handleSkillTool(name, args);
+      return await this.handleSkillTool(name, args, signal);
     }
 
     // Prompt & Resource Tools
@@ -156,13 +163,13 @@ export class RequestHandlers {
 
     // Built-in LLM Tools
     if (['llm_query', 'llm_decompose_task', 'llm_suggest_route', 'llm_summarize'].includes(name)) {
-      return await this.handleLLMTool(name, args);
+      return await this.handleLLMTool(name, args, signal);
     }
 
     throw new Error(`Unknown tool: ${name}`);
   }
 
-  private async handleLLMTool(name: string, args: any): Promise<any> {
+  private async handleLLMTool(name: string, args: any, signal?: AbortSignal): Promise<any> {
     // No blanket llmManager guard: Needle-backed cases (decompose/suggest
     // when the agent is on) must work without an LLM manager instance.
     const needLLM = () => {
@@ -180,33 +187,28 @@ export class RequestHandlers {
       case 'llm_decompose_task': {
         const tools = this.discovery.getTools();
         const summary = tools.map(t => `${t.name} (${t.category || 'utility'}): ${t.description}`).join('\n');
-        // Needle-first planning; honest failure when no provider can plan (M7: no fake plans).
-        if (isAgentEnabled()) {
-          try {
-            const { planTask } = await import('../agent/agent.js');
-            const plan = await planTask(
-              args.task, summary, undefined, undefined,
-              this.agentToolDecls(),
-              this.resolveGuidance(String(args.task || '')),
-            );
-            return {
-              ok: true,
-              ...this.planFields(plan),
-              subtasks: plan.steps.map(s => ({
-                step: s.step,
-                task: s.task,
-                recommendedCategory: s.recommendedCategory || 'utility',
-                tool: s.tool,
-                dependsOn: s.dependsOn,
-              })),
-            };
-          } catch (e) {
-            return this.plannerFailure(e);
-          }
+        // Needle, then the configured LLM, then a labelled keyword match.
+        try {
+          const { planTask } = await import('../agent/agent.js');
+          const plan = await planTask(
+            args.task, summary, signal, undefined,
+            this.agentToolDecls(),
+            this.resolveGuidance(String(args.task || '')),
+          );
+          return {
+            ok: true,
+            ...this.planFields(plan),
+            subtasks: plan.steps.map(s => ({
+              step: s.step,
+              task: s.task,
+              recommendedCategory: s.recommendedCategory || 'utility',
+              tool: s.tool,
+              dependsOn: s.dependsOn,
+            })),
+          };
+        } catch (e) {
+          return this.plannerFailure(e);
         }
-        const guard = needLLM();
-        if (guard) return guard;
-        return await this.llmManager!.decomposeTask(args.task, summary);
       }
 
       case 'llm_suggest_route': {
@@ -216,7 +218,7 @@ export class RequestHandlers {
           const { planTask } = await import('../agent/agent.js');
           const plan = await planTask(
             String(args.task || ''), '',
-            undefined, undefined,
+            signal, undefined,
             this.agentToolDecls(),
             this.resolveGuidance(String(args.task || '')),
           );
@@ -233,7 +235,7 @@ export class RequestHandlers {
               tools: planTools,
               estimatedDuration: planTools.reduce((sum, t: any) => sum + (t.estimatedDuration || 500), 0),
               complexity: Math.round(plan.steps.length * 10) / 10,
-              confidence: plan.steps.length ? Math.round((planTools.length / plan.steps.length) * 100) / 100 : 0,
+              confidence: plan.source === 'lexical' ? null : plan.steps.length ? Math.round((planTools.length / plan.steps.length) * 100) / 100 : 0,
               reasoning: `${plan.source} selected ${plan.steps.length} step(s); ${planTools.length} resolved against the registry`,
             }],
           };
@@ -288,6 +290,7 @@ export class RequestHandlers {
     return {
       source: plan.source,
       degraded: plan.source !== 'needle' || Boolean(plan.plannerError) || Boolean(plan.omittedSteps),
+      ...(plan.source === 'lexical' ? { warning: 'keyword match only, no model: verify each step and supply arguments before running it' } : {}),
       ...(plan.plannerError ? { plannerError: plan.plannerError } : {}),
       ...(plan.omittedSteps ? { omittedSteps: plan.omittedSteps } : {}),
     };
@@ -324,7 +327,7 @@ export class RequestHandlers {
     return parts.join('\n');
   }
 
-  private async handleCoreChainingTool(name: string, args: any): Promise<any> {
+  private async handleCoreChainingTool(name: string, args: any, signal?: AbortSignal): Promise<any> {
     switch (name) {
       case 'list_mcp_servers':
         const servers = this.discovery.getServers();
@@ -367,7 +370,7 @@ export class RequestHandlers {
           const { planTask } = await import('../agent/agent.js');
           const plan = await planTask(
             String(args.task || ''), '',
-            undefined, undefined,
+            signal, undefined,
             this.agentToolDecls(),
             this.resolveGuidance(String(args.task || '')),
           );
@@ -380,7 +383,7 @@ export class RequestHandlers {
               tools: [...resolved.keys()],
               estimatedDuration: planTools.reduce((sum, t: any) => sum + (t.estimatedDuration || 500), 0),
               complexity: Math.round(plan.steps.length * 10) / 10,
-              confidence: plan.steps.length ? Math.round((planTools.length / plan.steps.length) * 100) / 100 : 0,
+              confidence: plan.source === 'lexical' ? null : plan.steps.length ? Math.round((planTools.length / plan.steps.length) * 100) / 100 : 0,
               reasoning: `${plan.source} selected ${plan.steps.length} step(s); ${planTools.length} resolved against the registry`,
             }],
             totalRoutes: 1,
@@ -400,7 +403,7 @@ export class RequestHandlers {
         try {
           const plan = await planTask(
             String(args.problem || ''), '',
-            undefined, undefined,
+            signal, undefined,
             this.agentToolDecls(),
             this.resolveGuidance(String(args.problem || '')),
           );
@@ -428,10 +431,10 @@ export class RequestHandlers {
               tools: planTools,
               estimatedDuration: planTools.reduce((sum, t: any) => sum + (t.estimatedDuration || 500), 0),
               complexity: Math.round(plan.steps.length * 10) / 10,
-              confidence: Math.round(knownShare * 100) / 100,
+              confidence: plan.source === 'lexical' ? null : Math.round(knownShare * 100) / 100,
               reasoning: `${planTools.length}/${plan.steps.length} planned tools resolved against the discovery registry`,
             }],
-            confidence: Math.round(knownShare * 100) / 100,
+            confidence: plan.source === 'lexical' ? null : Math.round(knownShare * 100) / 100,
             reasoning: `${plan.source} produced ${plan.steps.length} step(s); reasoning cites registry tools only.`,
           };
         } catch (e) {
@@ -452,11 +455,13 @@ export class RequestHandlers {
         const tools = this.discovery.getTools();
         const taskText = String(args.task || args.thought || '');
         const step = await agentStep({
+            signal,
             task: taskText,
             observation: args.thought ? String(args.thought) : undefined,
             sessionId: args.sessionId ? String(args.sessionId) : undefined,
             tools: tools.map(t => ({ name: t.name, description: t.description, schema: (t.inputSchema as any)?.properties ? t.inputSchema : undefined })),
-            execute: args.execute !== false,
+            execute: args.execute !== false && process.env.MITOSIS_AGENT_ENABLED?.toLowerCase() !== 'false',
+            blocker: autoExecutionBlocker,
             executor: {
               executeTool: (tool, params, signal) => this.workflowOrchestrator.executeTool(tool, (params as Record<string, any>) || {}, { signal }),
             },
@@ -471,9 +476,11 @@ export class RequestHandlers {
             // Legacy-shaped fields (compat): thought numbering now mirrors state.
             thoughtNumber: n,
             totalThoughts: Math.max(total, n),
-            nextThoughtNeeded: step.decision.action === 'call_tool' || step.decision.action === 'revise',
+            nextThoughtNeeded: step.handoff
+              ? args.nextThoughtNeeded === true
+              : step.decision.action === 'call_tool' || step.decision.action === 'revise',
             // Agent-shaped fields.
-            source: 'needle-agent',
+            source: step.handoff ? 'handoff' : step.escalated ? 'escalation' : 'needle-agent',
             sessionId: step.sessionId,
             decision: step.decision,
             result: step.result,
@@ -903,7 +910,7 @@ export class RequestHandlers {
           ideas = result.ok && result.text ? parseIdeas(result.text) : null;
         }
         if (!ideas) {
-          return { ok: false, source: 'openrouter', error: 'ideation output unparseable after retry' };
+          return { ok: false, source: 'openrouter', error: result.ok ? 'ideation output unparseable after retry' : `ideation failed: ${result.error}` };
         }
         return {
           ok: true, source: 'openrouter',
@@ -954,7 +961,7 @@ export class RequestHandlers {
     }
   }
 
-  private async handleSkillTool(name: string, args: any): Promise<any> {
+  private async handleSkillTool(name: string, args: any, signal?: AbortSignal): Promise<any> {
     const catalog = sharedSkills();
     switch (name) {
       case 'list_skills': {
@@ -1010,7 +1017,7 @@ export class RequestHandlers {
           const { planTask } = await import('../agent/agent.js');
           const taskText = String(args.task || '');
           const plan = await planTask(
-            taskText, '', undefined, undefined,
+            taskText, '', signal, undefined,
             this.agentToolDecls(),
             this.resolveGuidance(taskText),
           );
@@ -1032,7 +1039,7 @@ export class RequestHandlers {
     }
   }
 
-  private async handleAgentTool(name: string, args: any): Promise<any> {    switch (name) {
+  private async handleAgentTool(name: string, args: any, signal?: AbortSignal): Promise<any> {    switch (name) {
       case 'workflow_status': {
         const status = this.workflowOrchestrator.getWorkflowStatus(String(args.workflowId || ''));
         if (!status) return { ok: false, error: `unknown workflow '${args.workflowId}'` };
@@ -1047,8 +1054,9 @@ export class RequestHandlers {
       }
 
       case 'agent_run': {
-        if (!isAgentEnabled()) {
-          return { ok: false, error: 'agent runtime disabled (engine missing and MITOSIS_AGENT_ENABLED not set; run npm run needle:fetch or set MITOSIS_AGENT_ENABLED=true)', tool: name };
+        // A missing engine is not a refusal: the LLM or a candidate handoff still serves the call.
+        if (process.env.MITOSIS_AGENT_ENABLED?.toLowerCase() === 'false') {
+          return { ok: false, error: 'agent runtime disabled by MITOSIS_AGENT_ENABLED=false', tool: name };
         }
         const taskText = String(args.task || '');
         const toolSchemas = this.agentToolDecls();
@@ -1061,6 +1069,8 @@ export class RequestHandlers {
           toolSchemas,
           orchestrator: this.workflowOrchestrator,
           guidance: this.resolveGuidance(taskText),
+          signal,
+          blocker: autoExecutionBlocker,
           limits: {
             maxIterations: args.maxIterations || 8,
             maxToolCalls: args.maxToolCalls || 12,
@@ -1079,6 +1089,7 @@ export class RequestHandlers {
           iterations: run.iterations,
           escalated: run.escalated,
           handoff: run.handoff,
+          ...(run.results?.length ? { results: run.results } : {}),
           escalation: {
             configured: escalationProviderAvailable(),
             provider: detectedEscalationProvider(),
