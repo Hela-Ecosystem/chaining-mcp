@@ -2,7 +2,9 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { autoExecutionBlocker } from './.dist/agent/execution-guard.js';
-import { agentRun } from './.dist/agent/agent.js';
+import { agentRun, planTask } from './.dist/agent/agent.js';
+import { OpenRouterProvider } from './.dist/agent/openrouter-provider.js';
+import { advertisedTools } from './.dist/tools/tool-registry.js';
 import { stripNegated, isTaskSettled, intentTools } from './.dist/agent/task-intents.js';
 import { toolResultError } from './.dist/agent/execution-result.js';
 import { NeedleProvider, needleConfigFromEnv } from './.dist/agent/needle-provider.js';
@@ -48,6 +50,30 @@ describe('execution guard', () => {
   });
 });
 
+describe('switches', () => {
+  test('AGENT_ESCALATION_ENABLED=false keeps the planning prompt on the machine', async (t) => {
+    const saved = process.env.AGENT_ESCALATION_ENABLED;
+    t.after(() => { if (saved === undefined) delete process.env.AGENT_ESCALATION_ENABLED; else process.env.AGENT_ESCALATION_ENABLED = saved; });
+    process.env.AGENT_ESCALATION_ENABLED = 'false';
+    const remote = t.mock.method(OpenRouterProvider.prototype, 'generate', async () => { throw new Error('must not be called'); });
+    const primary = { generate: async () => { throw new Error('down'); } };
+    const plan = await planTask('read the file a.txt', '', undefined, { primary }, [{ name: 'read_file' }]);
+    assert.equal(plan.source, 'lexical');
+    assert.equal(remote.mock.callCount(), 0);
+  });
+
+  test('agent_run is listed without an engine and hidden only when disabled', (t) => {
+    const saved = { ...process.env };
+    t.after(() => { process.env = saved; });
+    process.env.NEEDLE_ENGINE_PATH = '/nonexistent/needle3';
+    delete process.env.MITOSIS_AGENT_ENABLED;
+    delete process.env.MITOSIS_EXTERNAL_ORCHESTRATOR;
+    assert.ok(advertisedTools().some((tool) => tool.name === 'agent_run'));
+    process.env.MITOSIS_AGENT_ENABLED = 'false';
+    assert.ok(!advertisedTools().some((tool) => tool.name === 'agent_run'));
+  });
+});
+
 describe('completion honesty', () => {
   test('negation stripping keeps file names whole and stops at the next action', () => {
     assert.equal(intentTools('do not delete config.json').includes('delete_file'), false);
@@ -56,8 +82,16 @@ describe('completion honesty', () => {
 
   test('several actions or files are not settled by one read', () => {
     for (const task of ['read the file a.txt & delete the file b.txt', 'read the file a.txt plus delete the file b.txt', 'read the files a.txt b.txt']) {
-      assert.equal(isTaskSettled(task, ['read_file']), false, task);
+      assert.equal(isTaskSettled(task, [{ tool: 'read_file', args: {} }]), false, task);
     }
+  });
+
+  test('a call must answer its own clause', () => {
+    const clock = (timezone) => [{ tool: 'get_current_time', args: { timezone } }];
+    assert.equal(isTaskSettled('what time is it in Tokyo', clock('Asia/Tokyo')), true);
+    assert.equal(isTaskSettled('what time is it in Tokyo', clock('UTC')), false);
+    const reads = [{ tool: 'read_file', args: { path: 'a.txt' } }, { tool: 'read_file', args: { path: 'a.txt' } }];
+    assert.equal(isTaskSettled('read the file a.txt and then read the file b.txt', reads), false);
   });
 
   test('a non-zero exit status is a failure', () => {

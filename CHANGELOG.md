@@ -9,6 +9,8 @@
 - A timed-out call kept executing tools in the background.
 - `agent_run` and `sequentialthinking` could not execute any tool owned by another cell (`Unknown tool`). They now route through the runtime.
 - Unattended execution is read-only: a call that can change state is returned as a proposal. `HELA_AGENT_ALLOW_WRITES=true` opts in, and still refuses negated tasks, questions and arguments not present in the task.
+- `AGENT_ESCALATION_ENABLED=false` now also keeps planning prompts off the remote provider.
+- A run is complete only when each call answers its own part of the task, including the timezone asked for.
 - A non-zero exit status now counts as a failed tool call.
 - Cancelling a call during engine startup stops the engine.
 - The execution gate applies the per-family confidence thresholds; a hesitant call runs only if it is read-only, matches a stated intent and invents no argument.
@@ -16,6 +18,7 @@
 - Engine enablement checked the gen-2 file name; the SIGKILL fallback never fired.
 
 ### Changed
+- `agent_run` is listed even without a Needle engine; only `MITOSIS_AGENT_ENABLED=false` or passive mode hides it.
 - Recalled memory and prompt guidance are no longer put into Needle's prompt.
 - `agent_run` with no engine but an LLM key now runs on the LLM instead of refusing.
 

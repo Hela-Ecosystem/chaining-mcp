@@ -150,7 +150,7 @@ describe('agent loop with a hesitant engine', () => {
 
   test('lists, quantifiers and unknown clauses are never settled early', () => {
     for (const task of ['read the file a.txt, b.txt', 'read all files in src', 'read the file a.txt and then summarize it']) {
-      assert.equal(isTaskSettled(task, ['read_file']), false, task);
+      assert.equal(isTaskSettled(task, [{ tool: 'read_file', args: {} }]), false, task);
     }
   });
 });

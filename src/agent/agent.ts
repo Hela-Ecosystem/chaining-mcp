@@ -327,7 +327,7 @@ export async function agentRun(input: AgentRunInput): Promise<{ decision: AgentD
       rec({ kind: 'tool_result', tool: decision.tool, result, error });
       // The engine cannot say "done": after a success it repeats or refuses.
       // Completion is decided from the task instead, without another turn.
-      if (!error && needle && isPrimary(provider) && isTaskSettled(input.task, history.flatMap(h => 'tool' in h && !h.error && argsGrounded(input.task, h.args) ? [h.tool] : []))) {
+      if (!error && needle && isPrimary(provider) && isTaskSettled(input.task, history.flatMap(h => 'tool' in h && !h.error ? [{ tool: h.tool, args: h.args }] : []))) {
         const done: AgentDecision = { action: 'complete', result: successes() };
         rec({ kind: 'decision', decision: done });
         end('completed');
@@ -722,11 +722,12 @@ export async function planTask(
     }
   }
 
-  const escalation = providers?.escalation ?? new OpenRouterProvider();
-  let escalationError: string;
+  const escalationOff = process.env.AGENT_ESCALATION_ENABLED?.toLowerCase() === 'false';
+  const escalation = providers?.escalation ?? (escalationOff ? undefined : new OpenRouterProvider());
+  let escalationError = 'escalation disabled by AGENT_ESCALATION_ENABLED=false';
   // A model that answered "nothing fits" is not overruled by a keyword match.
   let judged = false;
-  {
+  if (escalation) {
     const tools = rankToolsForTask(available, task).slice(0, MAX_ESCALATION_PLAN_TOOLS)
       .map(t => ({ name: planToolName(t.name, t.server), description: compact(t.description || t.name, 160) }));
     const known = new Set(tools.map(t => t.name));

@@ -8,11 +8,9 @@ import { validationAnalysisTools } from './validation-analysis-tools.js';
 import { llmTools } from './llm-tools.js';
 import { agentTools, workflowLifecycleTools } from './agent-tools.js';
 import { skillTools } from './skill-tools.js';
-import { isAgentEnabled } from '../agent/diagnostics.js';
 import { isToolAllowed, orchestratorMode } from '../config/orchestrator-mode.js';
 
 const isLlmEnabled = (process.env.CHAINING_LLM_ENABLED || 'true').toLowerCase() !== 'false';
-const agentOn = isAgentEnabled();
 
 export const allTools: Tool[] = [
   ...coreChainingTools,
@@ -24,7 +22,7 @@ export const allTools: Tool[] = [
   ...workflowLifecycleTools,
   ...skillTools,
   ...(isLlmEnabled ? llmTools : []),
-  ...(agentOn ? agentTools : []),
+  ...agentTools,
 ];
 
 /** Passive mode reads only the bundled instructions, so it does not offer the repository-backed modes. */
@@ -40,7 +38,11 @@ function passiveSchema(tool: Tool): Tool {
 
 /** What tools/list advertises right now; passive mode narrows it to the allow-list. */
 export function advertisedTools(): Tool[] {
-  if (!orchestratorMode().passive) return allTools;
+  if (!orchestratorMode().passive) {
+    // Listed without an engine too: it then runs on the LLM or hands off.
+    const disabled = process.env.MITOSIS_AGENT_ENABLED?.toLowerCase() === 'false';
+    return disabled ? allTools.filter(tool => !agentTools.includes(tool)) : allTools;
+  }
   // The LLM utilities follow the same live decision here as at dispatch.
   const candidates = [...allTools.filter(tool => !llmTools.includes(tool)), ...llmTools];
   return candidates.filter(tool => isToolAllowed(tool.name)).map(passiveSchema);

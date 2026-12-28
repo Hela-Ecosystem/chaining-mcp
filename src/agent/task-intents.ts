@@ -48,11 +48,17 @@ export function intentTools(task: string): string[] {
   return tools.some((tool) => SHADOWS_READ.has(tool)) ? tools.filter((tool) => tool !== 'read_file') : tools;
 }
 
-/** True when every string argument comes from the task text; a timezone is the one value derived from a place name. */
+/** A timezone is derived from a place name, so its city must be in the text; bare "what time is it" allows UTC. */
+function timezoneGrounded(text: string, zone: string): boolean {
+  const city = zone.split('/').pop()!.replace(/_/g, ' ').toLowerCase();
+  return text.includes(city) || (city === 'utc' && !/\b(in|at|di)\s+\S/.test(text));
+}
+
+/** True when every string argument comes from the task text. */
 export function argsGrounded(task: string, args: unknown): boolean {
   const haystack = task.toLowerCase();
   const grounded = (value: unknown, key = ''): boolean => {
-    if (typeof value === 'string') return key === 'timezone' || haystack.includes(value.toLowerCase());
+    if (typeof value === 'string') return key === 'timezone' ? timezoneGrounded(haystack, value) : haystack.includes(value.toLowerCase());
     if (Array.isArray(value)) return value.every((item) => grounded(item, key));
     if (value && typeof value === 'object') return Object.entries(value).every(([k, v]) => grounded(v, k));
     return true;
@@ -71,7 +77,7 @@ export const READ_ONLY_INTENT_TOOLS: ReadonlySet<string> = new Set([
  * Lists and quantifiers ("a, b", "all files") are never settled: one call
  * cannot prove they are done.
  */
-export function isTaskSettled(task: string, succeeded: string[]): boolean {
+export function isTaskSettled(task: string, succeeded: Array<{ tool: string; args?: unknown }>): boolean {
   const wanted = stripNegated(task);
   if (/\b(all|each|every|semua|setiap)\b/i.test(wanted)) return false;
   const remaining = [...succeeded];
@@ -79,7 +85,8 @@ export function isTaskSettled(task: string, succeeded: string[]): boolean {
   return clauses.length > 0 && clauses.every((clause) => {
     if ((clause.match(/[\w-]+\.[a-z]\w{0,4}\b/gi) ?? []).length > 1) return false;
     const tools = intentTools(clause);
-    const index = remaining.findIndex((name) => tools.includes(name));
+    // The call must answer this clause: right tool, arguments taken from its words.
+    const index = remaining.findIndex((call) => tools.includes(call.tool) && argsGrounded(clause, call.args));
     if (index < 0) return false;
     remaining.splice(index, 1);
     return true;
