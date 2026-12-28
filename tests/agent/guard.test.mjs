@@ -86,6 +86,11 @@ describe('completion honesty', () => {
     }
   });
 
+  test('a conjunction inside a quoted name does not split the clause', () => {
+    const call = [{ tool: 'read_file', args: { path: 'Research and Development.txt' } }];
+    assert.equal(isTaskSettled('read the file "Research and Development.txt"', call), true);
+  });
+
   test('a call must answer its own clause', () => {
     const clock = (timezone) => [{ tool: 'get_current_time', args: { timezone } }];
     assert.equal(isTaskSettled('what time is it in Tokyo', clock('Asia/Tokyo')), true);

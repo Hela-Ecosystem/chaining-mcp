@@ -94,10 +94,12 @@ export function isTaskSettled(task: string, succeeded: Array<{ tool: string; arg
   });
 }
 
-/** Split a compound request into ordered clauses. */
+/** Split a compound request into ordered clauses; quoted text (a file name, a message) is never split. */
 export function splitClauses(task: string): string[] {
+  const quoted: string[] = [];
   return task
+    .replace(/"[^"\n]*"|\x60[^\x60\n]*\x60|“[^”\n]*”/g, (match) => `\u0000${quoted.push(match) - 1}\u0000`)
     .split(/\s*(?:;|\n|\s[&+]\s|,?\s+\b(?:and then|then|and|plus|also|lalu|kemudian|terus|dan|serta)\b\s+|\.\s+)\s*/i)
-    .map((clause) => clause.trim())
+    .map((clause) => clause.replace(/\u0000(\d+)\u0000/g, (_, index) => quoted[Number(index)]).trim())
     .filter(Boolean);
 }
