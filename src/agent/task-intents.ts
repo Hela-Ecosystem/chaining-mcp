@@ -50,6 +50,7 @@ export function intentTools(task: string): string[] {
 
 /** A timezone is derived from a place name, so its city must be in the text; bare "what time is it" allows UTC. */
 function timezoneGrounded(text: string, zone: string): boolean {
+  if (text.includes(zone.toLowerCase())) return true;
   const city = zone.split('/').pop()!.replace(/_/g, ' ').toLowerCase();
   return text.includes(city) || (city === 'utc' && !/\b(in|at|di)\s+\S/.test(text));
 }

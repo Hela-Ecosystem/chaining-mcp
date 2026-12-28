@@ -87,7 +87,8 @@ export function translateNativeDecision(rawText: string, needleApi: NeedleApi, t
 
 /** A hesitant call still runs when it only observes, the lexicon names the same tool and it invents no argument. */
 const corroborates = (task: string, call: { name: string; arguments?: unknown }): boolean =>
-  READ_ONLY_INTENT_TOOLS.has(call.name) && intentTools(task).includes(call.name) && argsGrounded(task, call.arguments);
+  READ_ONLY_INTENT_TOOLS.has(call.name)
+  && splitClauses(stripNegated(task)).some(clause => intentTools(clause).includes(call.name) && argsGrounded(clause, call.arguments));
 
 export function parseDecision(rawText: string): AgentDecision {
   const cleaned = rawText.replace(/```json/g, '').replace(/```/g, '').trim();

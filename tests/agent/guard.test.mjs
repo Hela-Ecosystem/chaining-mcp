@@ -90,6 +90,8 @@ describe('completion honesty', () => {
     const clock = (timezone) => [{ tool: 'get_current_time', args: { timezone } }];
     assert.equal(isTaskSettled('what time is it in Tokyo', clock('Asia/Tokyo')), true);
     assert.equal(isTaskSettled('what time is it in Tokyo', clock('UTC')), false);
+    assert.equal(isTaskSettled('what time is it in America/New_York', clock('America/New_York')), true);
+    assert.equal(isTaskSettled('what time is it', clock('UTC')), true);
     const reads = [{ tool: 'read_file', args: { path: 'a.txt' } }, { tool: 'read_file', args: { path: 'a.txt' } }];
     assert.equal(isTaskSettled('read the file a.txt and then read the file b.txt', reads), false);
   });
