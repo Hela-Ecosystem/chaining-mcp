@@ -55,11 +55,22 @@ export const POLICY_PROFILES: Record<string, PolicyProfile> = {
   'constrained': { name: 'constrained', approveDestructive: true, approvePrivileged: true, maxOutputBytes: 250_000 },
 };
 
+/** Unset means full-access. A name that does not exist is an error, never a silent fallback to full access. */
 export function resolveProfile(name?: string): PolicyProfile {
-  if (name && POLICY_PROFILES[name]) return POLICY_PROFILES[name];
-  const env = (process.env.HELA_POLICY_PROFILE || '').trim();
-  if (env && POLICY_PROFILES[env]) return POLICY_PROFILES[env];
-  return POLICY_PROFILES['full-access'];
+  const requested = (name || process.env.HELA_POLICY_PROFILE || '').trim();
+  if (!requested) return POLICY_PROFILES['full-access'];
+  if (!Object.hasOwn(POLICY_PROFILES, requested)) {
+    throw new Error(`Unknown policy profile '${requested}' (HELA_POLICY_PROFILE). Valid: ${Object.keys(POLICY_PROFILES).join(', ')}`);
+  }
+  return POLICY_PROFILES[requested];
+}
+
+/** A dispatch the policy refused. Never retried: the answer would be the same. */
+export class PolicyDeniedError extends Error {
+  constructor(reason: string) {
+    super(`policy denied: ${reason}`);
+    this.name = 'PolicyDeniedError';
+  }
 }
 
 /**
@@ -72,7 +83,10 @@ export function checkCapability(contract: HelaCapabilityContract, profile: Polic
     case 'read':
       return { allowed: true, reason: 'R0 observation', requiresApproval: false };
     case 'write':
-      return { allowed: true, reason: 'R1 reversible mutation under policy', requiresApproval: contract.requiresApproval };
+      if (contract.requiresApproval) {
+        return { allowed: false, reason: `R1 mutation '${contract.capability}' requires explicit approval`, requiresApproval: true };
+      }
+      return { allowed: true, reason: 'R1 reversible mutation under policy', requiresApproval: false };
     case 'destructive':
       if (profile.approveDestructive || contract.requiresApproval) {
         return { allowed: false, reason: `R2 destructive '${contract.capability}' requires explicit approval under profile '${profile.name}'`, requiresApproval: true };

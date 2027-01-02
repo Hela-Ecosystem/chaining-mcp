@@ -144,7 +144,6 @@ npm run needle:fetch   # manual re-fetch / platform override (only needed if aut
       "MEMORY_FILE_PATH": "/path/to/chaining-mcp/data/memory.json",
       "AWESOME_COPILOT_ENABLED": "true",
       "RELIABILITY_MONITORING_ENABLED": "true",
-      "GITHUB_TOKEN": "ghp_xxxx",
       "OPENROUTER_API_KEY": "sk-or-xxx"
     }
   }
@@ -155,7 +154,30 @@ npm run needle:fetch   # manual re-fetch / platform override (only needed if aut
 
 **Important:**
 - `OPENROUTER_API_KEY`: optional — feeds escalation and `brainstorming` only; the agent runs fully offline without it.
-- `GITHUB_TOKEN`: optional — live Awesome Copilot syncing; local catalog fallback otherwise.
+- Live Awesome Copilot syncing needs an `awesome-copilot` server in your user MCP config with `GITHUB__TOKEN` in that server's `env`. The ambient `GITHUB_TOKEN` is no longer passed on; the local catalog is used otherwise.
+
+### HTTP mode
+
+stdio is the default. For network use, start the HTTP transport with a token and the host names your clients use:
+
+```bash
+export MCP_HTTP_TOKEN="$(openssl rand -hex 32)"
+export MCP_HTTP_ALLOWED_HOSTS="mcp.example.internal"
+node dist/index.js --transport http
+```
+
+Clients send `Authorization: Bearer <token>`. The server refuses to start when the token or the host list is missing. Add `127.0.0.1` to the host list if a health check on the same machine uses that address. It does not do TLS, so put a TLS proxy in front of it on any network you do not control.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `HOST` / `PORT` | `0.0.0.0` / `8011` | Listen address; `--host` and `--port` override them |
+| `MCP_HTTP_TOKEN` | unset | Shared bearer token, 32 to 512 characters. Needed on loopback too |
+| `MCP_HTTP_ALLOWED_HOSTS` | loopback names | Comma-separated `Host` values to accept. Required for a non-loopback address |
+| `MCP_HTTP_ALLOWED_ORIGINS` | none | Comma-separated browser origins to accept |
+| `MCP_HTTP_MAX_BODY_BYTES` | `1048576` | Largest request body (1024 to 16777216) |
+| `MCP_HTTP_ALLOW_INSECURE` | `false` | `true` starts without a token. Anyone who reaches the port can then call every tool and read or finish every stored run |
+
+`GET /healthz` answers `{"status":"ok"}` without a token and the full report with one. JSON-RPC batches are refused. `tasks/list` takes a `limit` from 1 to 100, and `tasks/update` accepts only `completed`, `failed` or `cancelled`.
 
 ---
 
@@ -186,7 +208,7 @@ export MITOSIS_EXTERNAL_ORCHESTRATOR=meta7   # or any other name, such as "passi
 - The agent is off even with `MITOSIS_AGENT_ENABLED=true`; no Needle process starts. `HELA_PROFILE` and `HELA_POLICY_PROFILE` have no effect on the filter.
 - Discovery launches no configured MCP server; those servers are described from the runtime catalog and static fallbacks, and the instruction tools use their local copies.
 - Run state is kept in memory, whatever `HELA_RUNSTORE_PATH` says. Mitosis-owned writes into `.state.graph/`, `scratchs/`, `researchs/`, `designs/`, `provness/` or `ref/` are refused with `MITOSIS_RESERVED_PATH`. The workspace is `MITOSIS_WORKSPACE_ROOT`, else `HELA_WORKSPACE_ROOT`, else the working directory; set one of these when a host starts Mitosis elsewhere.
-- `/healthz` keeps its fields and adds `mode` and `externalOrchestrator`.
+- `/healthz` (with the token) keeps its fields and adds `mode` and `externalOrchestrator`.
 - Under `hela-runtime` (1.5.0 or later) the same variable also hides `hela.agent.run` and `hela.pipe`.
 
 ## Resources (18)
@@ -216,10 +238,12 @@ export MITOSIS_EXTERNAL_ORCHESTRATOR=meta7   # or any other name, such as "passi
 | `AGENT_REPEATED_FAILURE_THRESHOLD` | `3` | Consecutive tool errors that force escalation |
 | `OPENROUTER_API_KEY` | *optional* | Escalation + brainstorming key |
 | `CHAINING_LLM_*` | … | OpenRouter endpoint/model/max-tokens for the `llm_*` tools (`CHAINING_LLM_ENABLED` defaults `true`; set `false` to hide them) |
-| `GITHUB_TOKEN` | *optional* | Live Awesome Copilot syncing |
-| `MCP_DISCOVERY_CONFIG_PATHS` / `MCP_SERVERS` | *auto* | Discovery config |
+| `MITOSIS_TRUSTED_SKILL_ROOTS` | unset | Colon-separated directories that a linked skill folder may point into, besides the skills dirs themselves. Links inside a skill are never followed |
+| `MCP_DISCOVERY_CONFIG_PATHS` / `MCP_SERVERS` | *auto* | Discovery config. Listing a path does not approve it; see [Which servers are started](#which-servers-are-started) |
+| `MITOSIS_APPROVED_CONFIGS` | unset | JSON array of `{"path","sha256"}`: config files outside your home config whose servers may be started |
+| `MITOSIS_ALLOW_SERVER_ENV` | unset | Comma-separated code-loading variables (such as `PYTHONPATH`) that an approved server may set |
 | `MEMORY_FILE_PATH` | `./data/memory.json` | Persistent cache file |
-| `HELA_POLICY_PROFILE` | `full-access` | Capability policy profile (`full-access` = legacy behavior; `constrained` denies R3 tools such as remote shell) |
+| `HELA_POLICY_PROFILE` | `full-access` | Capability policy profile (`full-access` allows everything; `constrained` allows reviewed reads and reversible writes, and refuses destructive, privileged and unreviewed tools in agent runs, `sequentialthinking` and workflow steps). An unknown name stops startup. The reviewed list is `src/agent/tool-risk.ts` |
 | `HELA_RUNSTORE_PATH` | `./hela-runs.db` | SQLite WAL run/event store for durable workflows + kill-9 resume |
 | `HELA_RUNTIME_URL` | unset | HeLa Runtime Streamable HTTP endpoint for workflow steps targeting sibling cells, e.g. `http://127.0.0.1:8787/mcp`. The runtime sets it itself when it hosts Mitosis (hela-runtime ≥ 1.4.3); a value you set explicitly takes precedence. Set it manually only when running Mitosis standalone. Mitosis steps use its local tool registry. |
 | `HELA_NEEDLE_THRESHOLD_<FAMILY>` | per-family | Override Needle confidence threshold for a tool family, e.g. `HELA_NEEDLE_THRESHOLD_SHELL=0.8` (strictest family among a call's tools wins) |
@@ -273,6 +297,25 @@ src/
 ## Integration with Other MCP Servers
 
 Discovery scans your MCP config files, connects to real servers, and executes their tools through the workflow transport.
+
+### Which servers are started
+
+Opening a folder must not run its commands. Discovery starts a server only when its definition comes from:
+
+- your user config: `~/.cursor/mcp.json`, `~/.config/mcp/servers.json`, `~/.mcp/servers.json`, or a `discovery-config.json` in `~/.config/mcp` or `~/.mcp`;
+- the environment: `MCP_SERVERS` or `MCP_ESSENTIAL_SERVERS`;
+- a file you approved by path and hash.
+
+Other definitions, such as `mcp-servers.json` in the workspace, are listed with `trust: "unapproved"` and never started. To approve one, read it first, then:
+
+```bash
+f=$(realpath mcp-servers.json)
+export MITOSIS_APPROVED_CONFIGS="[{\"path\":\"$f\",\"sha256\":\"$(sha256sum "$f" | cut -d' ' -f1)\"}]"
+```
+
+Any change to the file withdraws the approval. The hash covers the config file only, not the programs it points to.
+
+A started server gets `PATH`, `HOME`, locale and temp variables plus its own `env`. Tokens from the Mitosis environment are not inherited, so put each credential in the `env` of the server that needs it. `list_mcp_servers` and `chaining://servers` return names, capabilities and `envNames`, without commands, arguments or values.
 
 ![Blotcat drawing a red continuous route map on a wall to connect scattered tools](assets/chaining-illustrations/02-route.jpg)
 ![Blotcat acting as a factory manager, operating conveyor belts for data handoffs](assets/chaining-illustrations/04-workflow.jpg)

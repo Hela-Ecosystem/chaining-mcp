@@ -61,7 +61,7 @@ Inject a secret as an env var for one command, never prints it.
 - Example: `python3 scripts/vault.py env github --env GH_TOKEN -- gh auth login`
 
 ### 7. Export / Import (encrypted, portable)
-Single encrypted blob (Fernet with PBKDF2 + fixed export salt, `0600`). Same master key decrypts it.
+One encrypted file (Fernet with PBKDF2, a new random salt per export, `0600`). The same master key decrypts it. Files from older versions still import; older versions cannot read new files, so update the receiver first. A replace import stops before changing anything if one entry is invalid.
 - **Export**: `python3 scripts/vault.py export --out /tmp/vault.enc`
 - **Import merge**: `python3 scripts/vault.py import --in /tmp/vault.enc --mode merge`
 - **Import replace**: `python3 scripts/vault.py import --in /tmp/vault.enc --mode replace`
@@ -74,7 +74,7 @@ Single encrypted blob (Fernet with PBKDF2 + fixed export salt, `0600`). Same mas
 
 ## Security Standards
 - **Encryption**: Authenticated Fernet encryption with PBKDF2HMAC-SHA256 (480,000 iterations).
-- **Masking**: Secrets are masked in standard logs/output unless explicitly requested.
+- **Masking**: Secrets are masked in standard logs/output unless explicitly requested. Values up to 8 characters and PIN/CVV/OTP fields show no characters at all.
 - **Isolation**: The Master Key should never be stored in plaintext on disk.
 - **Compatibility**: `MASTER_KEY` remains a deprecated fallback for existing installations.
 - **Storage**: Override runtime paths with `MEMA_VAULT_DB_PATH`, `MEMA_VAULT_SALT_PATH`, and `MEMA_VAULT_BACKUP_DIR` when packaging or sharing the skill.

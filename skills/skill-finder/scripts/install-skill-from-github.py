@@ -7,6 +7,7 @@ import argparse
 from dataclasses import dataclass
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -161,19 +162,61 @@ def _git_sparse_checkout(repo_url: str, ref: str, paths: list[str], dest_dir: st
     return repo_dir
 
 
-def _validate_skill(path: str) -> None:
-    if not os.path.isdir(path):
-        raise InstallError(f"Skill path not found: {path}")
-    skill_md = os.path.join(path, "SKILL.md")
-    if not os.path.isfile(skill_md):
+def _reject_special_files(root: str) -> None:
+    """Accept only directories and regular files; a link could copy files from outside the repo."""
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                _reject_special_files(entry.path)
+            elif not entry.is_file(follow_symlinks=False):
+                raise InstallError(f"Skill contains a symlink or special file: {entry.name}")
+
+
+def _validate_skill(repo_root: str, path: str) -> str:
+    """Check the skill without following any link, and return its directory."""
+    current = repo_root
+    for part in os.path.normpath(path).split(os.sep):
+        current = os.path.join(current, part)
+        try:
+            mode = os.lstat(current).st_mode
+        except OSError:
+            raise InstallError(f"Skill path not found: {path}") from None
+        if not stat.S_ISDIR(mode):
+            raise InstallError(f"Skill path is not a plain directory: {path}")
+    _reject_special_files(current)
+    if not os.path.isfile(os.path.join(current, "SKILL.md")):
         raise InstallError("SKILL.md not found in selected skill directory.")
+    return current
 
 
-def _copy_skill(src: str, dest_dir: str) -> None:
-    os.makedirs(os.path.dirname(dest_dir), exist_ok=True)
-    if os.path.exists(dest_dir):
+def _require_free(dest_dir: str) -> None:
+    if os.path.lexists(dest_dir):
         raise InstallError(f"Destination already exists: {dest_dir}")
-    shutil.copytree(src, dest_dir)
+
+
+def _install_skills(skills: list[tuple[str, str]], dest_root: str) -> list[tuple[str, str]]:
+    """Copy every skill to a private sibling directory, then move them all into place or none."""
+    os.makedirs(dest_root, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=".skill-install-", dir=dest_root)
+    published: list[tuple[str, str]] = []
+    try:
+        for name, src in skills:
+            shutil.copytree(src, os.path.join(staging, name), symlinks=True)
+            _reject_special_files(os.path.join(staging, name))
+        for name, _src in skills:
+            dest_dir = os.path.join(dest_root, name)
+            _require_free(dest_dir)
+            os.rename(os.path.join(staging, name), dest_dir)
+            published.append((name, dest_dir))
+    except BaseException as exc:
+        for _name, dest_dir in published:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        if isinstance(exc, (OSError, shutil.Error)):
+            raise InstallError(f"Install failed: {exc}") from exc
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return published
 
 
 def _build_repo_url(owner: str, repo: str) -> str:
@@ -279,20 +322,18 @@ def main(argv: list[str]) -> int:
         tmp_dir = tempfile.mkdtemp(prefix="skill-install-", dir=_tmp_root())
         try:
             repo_root = _prepare_repo(source, args.method, tmp_dir)
-            installed = []
+            skills: list[tuple[str, str]] = []
             for path in source.paths:
                 skill_name = args.name if len(source.paths) == 1 else None
                 skill_name = skill_name or os.path.basename(path.rstrip("/"))
                 _validate_skill_name(skill_name)
                 if not skill_name:
                     raise InstallError("Unable to derive skill name.")
-                dest_dir = os.path.join(dest_root, skill_name)
-                if os.path.exists(dest_dir):
-                    raise InstallError(f"Destination already exists: {dest_dir}")
-                skill_src = os.path.join(repo_root, path)
-                _validate_skill(skill_src)
-                _copy_skill(skill_src, dest_dir)
-                installed.append((skill_name, dest_dir))
+                if any(skill_name == name for name, _src in skills):
+                    raise InstallError(f"Two paths would install as '{skill_name}'.")
+                _require_free(os.path.join(dest_root, skill_name))
+                skills.append((skill_name, _validate_skill(repo_root, path)))
+            installed = _install_skills(skills, dest_root)
         finally:
             if os.path.isdir(tmp_dir):
                 shutil.rmtree(tmp_dir, ignore_errors=True)

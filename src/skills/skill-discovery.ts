@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync, existsSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
@@ -103,6 +103,34 @@ function parseFrontmatter(raw: string): ParsedFrontmatter {
   return { data, body: text.slice(end + 4).trim() };
 }
 
+const MAX_SKILL_FILE_BYTES = 500_000;
+
+/** Read a regular file inside a skill. Any symlink on the way, or an oversized file, is refused. */
+function readSkillFile(root: string, file: string): string {
+  const path = join(root, file);
+  if (realpathSync(path) !== path) throw new Error('symlinked files are not served');
+  const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = fstatSync(descriptor);
+    if (!info.isFile()) throw new Error('not a regular file');
+    if (info.size >= MAX_SKILL_FILE_BYTES) throw new Error('file is too large');
+    return readFileSync(descriptor, 'utf8');
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+function canonicalRoots(dirs: string[]): string[] {
+  return dirs.flatMap((dir) => {
+    try { return [realpathSync(dir)]; } catch { return []; }
+  });
+}
+
+/** Directories a top-level skill link may lead into, besides the configured skill directories. */
+function trustedLinkRoots(): string[] {
+  return canonicalRoots((process.env.MITOSIS_TRUSTED_SKILL_ROOTS ?? '').split(':').filter((dir) => isAbsolute(dir)));
+}
+
 function listFilesRecursive(dir: string, base: string, out: string[], depth = 0): void {
   if (depth > 3) return;
   let entries: string[];
@@ -116,12 +144,12 @@ function listFilesRecursive(dir: string, base: string, out: string[], depth = 0)
     const full = join(dir, e);
     let st;
     try {
-      st = statSync(full);
+      st = lstatSync(full);
     } catch {
       continue;
     }
     if (st.isDirectory()) listFilesRecursive(full, base, out, depth + 1);
-    else if (st.size < 500000) out.push(full.slice(base.length + 1));
+    else if (st.isFile() && st.size < MAX_SKILL_FILE_BYTES) out.push(full.slice(base.length + 1));
   }
 }
 
@@ -138,7 +166,7 @@ export class SkillDiscovery {
   /** Scan with short TTL cache (per directory-set) so hot guidance paths
    *  don't re-read every SKILL.md on each call. */
   scan(dirs: string[] = defaultSkillDirs()): SkillInfo[] {
-    const key = JSON.stringify(dirs);
+    const key = JSON.stringify([dirs, process.env.MITOSIS_TRUSTED_SKILL_ROOTS]);
     const now = Date.now();
     if (this.cache && this.cache.key === key && now - this.cache.at < this.cacheTtlMs) {
       return this.cache.skills;
@@ -159,6 +187,8 @@ export class SkillDiscovery {
   }
 
   private scanFresh(dirs: string[]): SkillInfo[] {
+    this.parseErrors.clear();
+    const trusted = [...canonicalRoots(dirs), ...trustedLinkRoots()];
     const skills: SkillInfo[] = [];
     const seen = new Set<string>();
     for (const dir of dirs) {
@@ -170,17 +200,27 @@ export class SkillDiscovery {
       }
       for (const e of entries) {
         if (e.startsWith('.')) continue;
-        const skillDir = join(dir, e);
-        const skillFile = join(skillDir, 'SKILL.md');
-        if (!existsSync(skillFile)) continue;
+        const entryPath = join(dir, e);
+        const skillFile = join(entryPath, 'SKILL.md');
         try {
-          const text = readFileSync(skillFile, 'utf8');
+          const skillDir = realpathSync(entryPath);
+          if (lstatSync(entryPath).isSymbolicLink() && !trusted.some((root) => skillDir.startsWith(root + sep))) {
+            this.parseErrors.set(e, `${entryPath}: links outside the trusted skill roots (MITOSIS_TRUSTED_SKILL_ROOTS)`);
+            continue;
+          }
+          if (!lstatSync(join(skillDir, 'SKILL.md'), { throwIfNoEntry: false })) continue;
+          let text: string;
+          try {
+            text = readSkillFile(skillDir, 'SKILL.md');
+          } catch (error) {
+            this.parseErrors.set(e, `${skillFile}: ${error instanceof Error && !('code' in error) ? error.message : 'unreadable'}`);
+            continue;
+          }
           const { data, body, error } = parseFrontmatter(text);
           if (error) {
             this.parseErrors.set(e, `${skillFile}: ${error}`);
             continue;
           }
-          this.parseErrors.delete(e);
           const name = data.name || e;
           if (seen.has(name)) continue;
           const files: string[] = [];
@@ -230,7 +270,8 @@ export class SkillDiscovery {
     }
     if (!found.files.includes(file)) return { ok: false, reason: 'file_not_in_skill', available: found.files };
     try {
-      const text = readFileSync(join(found.path, file), 'utf8');
+      // Checked again on every read: the cached listing may be older than the files.
+      const text = readSkillFile(found.path, file);
       const { body } = parseFrontmatter(text);
       return { ok: true, detail: { ...found, content: body } };
     } catch {

@@ -1,12 +1,31 @@
 import { glob } from 'glob';
-import { readFile, readdir, stat, access } from 'fs/promises';
-import { join, dirname } from 'path';
+import { readFile, readdir, access } from 'fs/promises';
+import { join } from 'path';
 import { homedir } from 'os';
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
 import { orchestratorMode } from '../config/orchestrator-mode.js';
 import { MCPServerInfo, ToolInfo, MCPServerInfoSchema } from '../types.js';
 import { ConfigLoader } from '../config/config-loader.js';
-import { DiscoveryConfig, EssentialServerConfig, FallbackToolConfig } from '../config/discovery-config.js';
+import { DiscoveryConfig } from '../config/discovery-config.js';
+import { buildServerEnv, readConfigSource, type ConfigSource, type ServerTrust } from '../config/server-approval.js';
+
+/** What clients may see: env names without values, and no command line, which can carry secrets too. */
+export interface PublicServerInfo {
+  name: string;
+  trust: ServerTrust;
+  capabilities: MCPServerInfo['capabilities'];
+  envNames: string[];
+}
+
+interface ServerOrigin {
+  trust: ServerTrust;
+  /** Where an approved command runs; the workspace only for a config the operator approved by digest. */
+  cwd: string;
+}
+
+interface DiscoveredServer extends ServerOrigin {
+  server: MCPServerInfo;
+}
 
 function catalogEstimates(tool: { estimatedComplexity?: unknown; estimatedDuration?: unknown }) {
   const { estimatedComplexity, estimatedDuration } = tool;
@@ -20,6 +39,8 @@ function catalogEstimates(tool: { estimatedComplexity?: unknown; estimatedDurati
 
 export class MCPServerDiscovery {
   private servers: Map<string, MCPServerInfo> = new Map();
+  /** Kept apart from the server data, so no config file can claim its own trust. */
+  private origins: Map<string, ServerOrigin> = new Map();
   private tools: Map<string, ToolInfo> = new Map();
   private configLoader: ConfigLoader;
   private config!: DiscoveryConfig;
@@ -29,7 +50,7 @@ export class MCPServerDiscovery {
   private cacheHits: number = 0;
   private cacheMisses: number = 0;
 
-  constructor() {
+  constructor(private readonly spawnProcess: typeof spawn = spawn) {
     this.configLoader = new ConfigLoader();
   }
 
@@ -131,32 +152,42 @@ export class MCPServerDiscovery {
     const packageJsonPaths = await this.findPackageJsonFiles();
     configPaths.push(...packageJsonPaths);
 
-    const discoveredServers: MCPServerInfo[] = [];
+    const configured: DiscoveredServer[] = [];
 
     for (const configPath of configPaths) {
       try {
-        const servers = await this.loadServersFromConfig(configPath);
-        discoveredServers.push(...servers);
+        const source = await readConfigSource(configPath);
+        const origin = this.originOf(source);
+        configured.push(...this.parseServers(source.content).map(server => ({ server, ...origin })));
       } catch (error) {
         // Config file doesn't exist or is invalid, continue
         continue;
       }
     }
 
-    // Also try to discover from environment variables
-    const envServers = this.discoverFromEnvironment();
-    discoveredServers.push(...envServers);
-
-    // Add essential servers from configuration
-    const essentialServers = this.getEssentialServers();
-    discoveredServers.push(...essentialServers);
+    // The process environment and the loaded discovery config belong to the operator.
+    for (const server of [...this.discoverFromEnvironment(), ...this.getEssentialServers()]) {
+      configured.push({ server, trust: 'approved', cwd: homedir() });
+    }
 
     // The runtime catalog covers cells that client configs cannot see.
     const catalog = await this.loadHelaCatalog();
-    for (const server of catalog.servers) {
-      if (!discoveredServers.some((candidate) => candidate.name === server.name)) {
-        discoveredServers.push(server);
-      }
+
+    // Lowest precedence first. An unapproved definition never replaces an approved or catalog one,
+    // and everything is rebuilt, so a withdrawn approval does not survive a refresh.
+    this.servers.clear();
+    this.origins.clear();
+    const store = ({ server, trust, cwd }: DiscoveredServer) => {
+      this.servers.set(server.name, server);
+      this.origins.set(server.name, { trust, cwd });
+    };
+    configured.filter(entry => entry.trust === 'unapproved').forEach(store);
+    catalog.servers.forEach(server => store({ server, trust: 'catalog', cwd: homedir() }));
+    configured.filter(entry => entry.trust === 'approved').forEach(store);
+
+    for (const [name, tool] of this.tools) {
+      const trust = this.origins.get(tool.serverName)?.trust;
+      if (!trust || (trust === 'unapproved' && tool.discoverySource !== 'fallback')) this.tools.delete(name);
     }
     for (const tool of catalog.tools) {
       if (!this.tools.has(tool.name) || this.tools.get(tool.name)?.discoverySource === 'fallback') {
@@ -164,10 +195,6 @@ export class MCPServerDiscovery {
       }
     }
 
-    // Store discovered servers
-    for (const server of discoveredServers) {
-      this.servers.set(server.name, server);
-    }
     this.lastDiscoveryTime = Date.now();
 
     return Array.from(this.servers.values());
@@ -200,12 +227,18 @@ export class MCPServerDiscovery {
     }
   }
 
+  private originOf(source: ConfigSource): ServerOrigin {
+    return {
+      trust: source.trust ? 'approved' : 'unapproved',
+      cwd: source.trust === 'digest' ? process.cwd() : homedir(),
+    };
+  }
+
   /**
-   * Load servers from a configuration file
+   * Parse the servers of a configuration file
    */
-  private async loadServersFromConfig(configPath: string): Promise<MCPServerInfo[]> {
+  private parseServers(content: string): MCPServerInfo[] {
     try {
-      const content = await readFile(configPath, 'utf-8');
       const config = JSON.parse(content);
 
       // Handle Cursor MCP configuration format
@@ -284,13 +317,13 @@ export class MCPServerDiscovery {
 
     const tools: ToolInfo[] = [];
 
-    for (const [serverName, serverInfo] of this.servers) {
+    for (const serverName of this.servers.keys()) {
       try {
-        const serverTools = await this.extractToolsFromServer(serverName, serverInfo);
+        const serverTools = await this.extractToolsFromServer(serverName);
         tools.push(...serverTools);
       } catch (error) {
         // Add fallback tools for known server types
-        const fallbackTools = this.getFallbackTools(serverName, serverInfo);
+        const fallbackTools = this.getFallbackTools(serverName);
         tools.push(...fallbackTools);
       }
     }
@@ -311,19 +344,22 @@ export class MCPServerDiscovery {
   /**
    * Extract tools from a specific server
    */
-  private async extractToolsFromServer(serverName: string, serverInfo: MCPServerInfo): Promise<ToolInfo[]> {
+  private async extractToolsFromServer(serverName: string): Promise<ToolInfo[]> {
     const tools: ToolInfo[] = [];
 
     // Passive mode launches nothing: a configured server could start work or write into the coordinator's workspace.
-    if (orchestratorMode().passive) return this.getFallbackTools(serverName, serverInfo);
+    // Catalog cells run inside the runtime, and an unapproved server is only listed; neither is probed.
+    if (orchestratorMode().passive || this.origins.get(serverName)?.trust !== 'approved') {
+      return this.getFallbackTools(serverName);
+    }
 
     try {
       // Try to connect to the server and query its tools
-      const serverTools = await this.queryServerTools(serverName, serverInfo);
+      const serverTools = await this.queryServerTools(serverName);
       tools.push(...serverTools);
     } catch (error) {
       // If connection fails, use fallback tools based on server name/type
-      const fallbackTools = this.getFallbackTools(serverName, serverInfo);
+      const fallbackTools = this.getFallbackTools(serverName);
       tools.push(...fallbackTools);
     }
 
@@ -331,11 +367,30 @@ export class MCPServerDiscovery {
   }
 
   /**
+   * The only place a configured server is started. Approval and environment are
+   * settled here, immediately before the spawn, so no caller can skip them.
+   */
+  spawnApproved(serverName: string): ChildProcessWithoutNullStreams {
+    const server = this.servers.get(serverName);
+    const origin = this.origins.get(serverName);
+    if (!server || origin?.trust !== 'approved') throw new Error(`server '${serverName}' is not approved to run`);
+    if (orchestratorMode().passive) throw new Error('passive mode starts no servers');
+    const child = this.spawnProcess(server.command, server.args, {
+      cwd: origin.cwd,
+      env: buildServerEnv(server.env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    // A server that exits before reading its input is reported by 'close', not by a crash here.
+    child.stdin.on('error', () => {});
+    return child;
+  }
+
+  /**
    * Query a server for its tools using MCP protocol
    */
-  private async queryServerTools(serverName: string, serverInfo: MCPServerInfo): Promise<ToolInfo[]> {
+  private async queryServerTools(serverName: string): Promise<ToolInfo[]> {
     return new Promise((resolve, reject) => {
-      let child: ChildProcess | null = null;
+      let child: ChildProcessWithoutNullStreams | null = null;
       const timeout = setTimeout(() => {
         if (child) {
           try { child.kill('SIGKILL'); } catch (_) {}
@@ -344,10 +399,7 @@ export class MCPServerDiscovery {
       }, 1000); // 1 second timeout per server
 
       try {
-        child = spawn(serverInfo.command, serverInfo.args, {
-          env: { ...process.env, ...serverInfo.env },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        child = this.spawnApproved(serverName);
 
         let output = '';
         let errorOutput = '';
@@ -395,7 +447,7 @@ export class MCPServerDiscovery {
       } catch (error) {
         clearTimeout(timeout);
         if (child) {
-          try { (child as ChildProcess).kill('SIGKILL'); } catch (_) {}
+          try { (child as ChildProcessWithoutNullStreams).kill('SIGKILL'); } catch (_) {}
         }
         reject(new Error(`Failed to query server ${serverName}: ${error instanceof Error ? error.message : String(error)}`));
       }
@@ -436,7 +488,7 @@ export class MCPServerDiscovery {
   /**
    * Get fallback tools for known server types from configuration
    */
-  private getFallbackTools(serverName: string, serverInfo: MCPServerInfo): ToolInfo[] {
+  private getFallbackTools(serverName: string): ToolInfo[] {
     const tools: ToolInfo[] = [];
 
     // Find matching fallback tool configuration
@@ -483,6 +535,20 @@ export class MCPServerDiscovery {
    */
   getServers(): MCPServerInfo[] {
     return Array.from(this.servers.values());
+  }
+
+  getServerTrust(serverName: string): ServerTrust | undefined {
+    return this.origins.get(serverName)?.trust;
+  }
+
+  /** Server list for clients; the internal definitions stay untouched. */
+  getPublicServers(): PublicServerInfo[] {
+    return this.getServers().map(server => ({
+      name: server.name,
+      trust: this.origins.get(server.name)?.trust ?? 'unapproved',
+      capabilities: server.capabilities,
+      envNames: Object.keys(server.env ?? {}),
+    }));
   }
 
   /**

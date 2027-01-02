@@ -1,6 +1,5 @@
 import { checkToolAvailability, indexToolsByServer } from '../core/tool-availability.js';
 import { orchestratorMode, passiveRefusal } from '../config/orchestrator-mode.js';
-import { spawn } from 'child_process';
 import { MCPServerDiscovery } from '../core/discovery.js';
 import { SmartRouteOptimizer } from '../core/optimizer.js';
 import { TimeManager } from '../managers/time-manager.js';
@@ -330,14 +329,9 @@ export class RequestHandlers {
   private async handleCoreChainingTool(name: string, args: any, signal?: AbortSignal): Promise<any> {
     switch (name) {
       case 'list_mcp_servers':
-        const servers = this.discovery.getServers();
+        const servers = this.discovery.getPublicServers();
         return {
-          servers: servers.map(s => ({
-            name: s.name,
-            command: s.command,
-            args: s.args,
-            capabilities: s.capabilities,
-          })),
+          servers,
           total: servers.length,
         };
 
@@ -503,12 +497,14 @@ export class RequestHandlers {
 
   private async handleAwesomeCopilotTool(name: string, args: any): Promise<any> {
     const awesomeCopilotServer = this.discovery.getServers().find(server => server.name === 'awesome-copilot');
-    const githubToken = awesomeCopilotServer?.env?.GITHUB__TOKEN || process.env.GITHUB_TOKEN || process.env.GITHUB__TOKEN;
+    // Only a token granted in the server's own definition counts; the ambient GITHUB_TOKEN is never passed on.
+    const githubToken = awesomeCopilotServer?.env?.GITHUB__TOKEN;
 
     // If external server and token are configured, attempt remote call first (never in passive mode: it launches a process)
-    if (!orchestratorMode().passive && awesomeCopilotServer && githubToken && githubToken !== 'your_github_token_here') {
+    if (!orchestratorMode().passive && githubToken && githubToken !== 'your_github_token_here'
+      && this.discovery.getServerTrust('awesome-copilot') === 'approved') {
       try {
-        const result = await this.executeAwesomeCopilotTool(awesomeCopilotServer, name, args);
+        const result = await this.executeAwesomeCopilotTool(name, args);
         if (result && !result.error) {
           return result;
         }
@@ -526,7 +522,7 @@ export class RequestHandlers {
       warning: LOCAL_FALLBACK_NOTICE,
       degraded: {
         reason: LOCAL_FALLBACK_NOTICE,
-        ...(githubToken ? {} : { hint: 'set GITHUB_TOKEN and configure the awesome-copilot MCP server' }),
+        ...(githubToken ? {} : { hint: 'configure the awesome-copilot MCP server in your user MCP config, with GITHUB__TOKEN in its env' }),
       },
       ...extra,
     });
@@ -553,7 +549,7 @@ export class RequestHandlers {
     throw new Error(`Unknown awesome copilot tool: ${name}`);
   }
 
-  private async executeAwesomeCopilotTool(serverInfo: any, toolName: string, args: any): Promise<any> {
+  private async executeAwesomeCopilotTool(toolName: string, args: any): Promise<any> {
     return new Promise((resolve, reject) => {
       let child: any = null;
       const timeout = setTimeout(() => {
@@ -564,10 +560,7 @@ export class RequestHandlers {
       }, 3000); // 3 second timeout
 
       try {
-        child = spawn(serverInfo.command, serverInfo.args, {
-          env: { ...process.env, ...serverInfo.env },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        child = this.discovery.spawnApproved('awesome-copilot');
 
         let output = '';
         let errorOutput = '';
@@ -998,7 +991,8 @@ export class RequestHandlers {
             };
           }
           // A SKILL.md that failed to parse is not the same as a missing skill.
-          const failures = catalog.parseFailures();
+          const failures = catalog.parseFailures()
+            .sort((a, b) => Number(b.skill === name) - Number(a.skill === name));
           return {
             ok: false,
             error: `unknown skill '${name}'`,

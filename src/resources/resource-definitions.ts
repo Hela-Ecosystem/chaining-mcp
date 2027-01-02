@@ -4,7 +4,7 @@ export const chainingResources: Resource[] = [
   {
     uri: 'chaining://servers',
     name: 'MCP Servers',
-    description: 'Returns a JSON list of all discovered MCP servers',
+    description: 'Returns a JSON list of all discovered MCP servers with trust, capabilities and env variable names',
     mimeType: 'application/json',
   },
   {

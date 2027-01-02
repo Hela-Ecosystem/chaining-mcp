@@ -3,6 +3,7 @@ import { orchestratorMode } from '../config/orchestrator-mode.js';
 import { resolve } from 'path';
 
 export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+export const TERMINAL_RUN_STATUSES: readonly RunStatus[] = ['completed', 'failed', 'cancelled'];
 /**
  * 'unknown' = step was 'running' when the process died / handle expired:
  * outcome is genuinely unknown (side effect may or may not have happened).
@@ -142,6 +143,24 @@ export class RunStore {
 
   finishRun(runId: string, status: RunStatus): void {
     this.db.prepare('UPDATE runs SET status = ?, updated_at = ? WHERE id = ?').run(status, new Date().toISOString(), runId);
+  }
+
+  /**
+   * End a running run on behalf of an external caller. Unlike finishRun (used by the
+   * orchestrator, where a resumed run may go from failed to completed), a run that
+   * already ended keeps its status.
+   */
+  closeRun(runId: string, status: RunStatus): 'updated' | 'unchanged' | 'conflict' | 'missing' {
+    const { changes } = this.db.prepare("UPDATE runs SET status = ?, updated_at = ? WHERE id = ? AND status = 'running'")
+      .run(status, new Date().toISOString(), runId);
+    if (Number(changes) > 0) return 'updated';
+    const row = this.db.prepare('SELECT status FROM runs WHERE id = ?').get(runId) as { status: RunStatus } | undefined;
+    if (!row) return 'missing';
+    return row.status === status ? 'unchanged' : 'conflict';
+  }
+
+  listRuns(limit: number): StoredRun[] {
+    return this.db.prepare('SELECT * FROM runs ORDER BY created_at DESC LIMIT ?').all(limit) as unknown as StoredRun[];
   }
 
   completedStepIds(runId: string): Set<string> {

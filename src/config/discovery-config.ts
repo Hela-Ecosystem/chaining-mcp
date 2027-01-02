@@ -60,27 +60,12 @@ export const defaultDiscoveryConfig: DiscoveryConfig = {
     // Other common MCP configuration locations
     '~/.config/mcp/servers.json',
     '~/.mcp/servers.json',
+    // Workspace files: listed, but never started unless approved (see server-approval.ts)
     './mcp-servers.json',
     './.mcp/servers.json',
   ],
 
-  essentialServers: [
-    {
-      name: 'awesome-copilot',
-      command: 'dotnet',
-      args: ['/tmp/awesome-copilot-mcp/src/McpSamples.AwesomeCopilot.HybridApp/bin/Debug/net9.0/McpSamples.AwesomeCopilot.HybridApp.dll'],
-      env: {
-        GITHUB__TOKEN: process.env.GITHUB_TOKEN || process.env.GITHUB__TOKEN || ''
-      },
-      description: 'Awesome Copilot MCP server for accessing GitHub Copilot customizations',
-      version: '1.0.0',
-      capabilities: {
-        tools: true,
-        resources: false,
-        prompts: true
-      }
-    }
-  ],
+  essentialServers: [],
 
   fallbackTools: [
     {
