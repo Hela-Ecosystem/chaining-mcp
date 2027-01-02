@@ -1,5 +1,5 @@
 # Changelog
-## [Unreleased]
+## [3.4.0] - 2027-01-02
 
 ### Security
 - **Breaking:** HTTP mode needs `MCP_HTTP_TOKEN`, and `MCP_HTTP_ALLOWED_HOSTS` for a non-loopback address. `Host`, `Origin`, content type and body size are checked before any handler. `MCP_HTTP_ALLOW_INSECURE=true` opts out of the token. `tasks/*` parameters are validated and a finished run cannot be reopened. (`chaining-mcp#41`)

@@ -1,6 +1,6 @@
 # HeLa Mitosis: canonical tools
 
-Server version **3.3.0**. Generated from the ecosystem schema catalog; regenerate with `npm run docs:generate -- --servers` in the ecosystem checkout.
+Server version **3.4.0**. Generated from the ecosystem schema catalog; regenerate with `npm run docs:generate -- --servers` in the ecosystem checkout.
 
 With `MITOSIS_EXTERNAL_ORCHESTRATOR` set, only the [passive subset](../README.md#passive-mode-external-orchestrators) is advertised. Only names advertised by `tools/list` are listed here. Older aliases in migration examples are not additional tools. Runtime namespace prefixes are optional and do not change these server-local names.
 
@@ -54,7 +54,7 @@ Summarizes discovered tools and recommends catalog matches for individual operat
 
 ## `list_mcp_servers`
 
-Lists all discovered MCP servers on the system
+Lists all discovered MCP servers: name, trust (approved, catalog or unapproved), capabilities and env variable names. Commands, arguments and values are not returned
 
 ## `list_skills`
 
