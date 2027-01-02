@@ -1,15 +1,20 @@
-import http from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { RunStore } from '../agent/run-store.js';
+import { RunStore, TERMINAL_RUN_STATUSES, type RunStatus } from '../agent/run-store.js';
 import { MCP_SERVER_VERSION } from '../version.js';
 import { orchestratorMode } from '../config/orchestrator-mode.js';
+import {
+  HttpBoundary, HttpError, normalizeMcpHeaders, readEnvelope, resolveHttpSettings, sendJson, serveStateless,
+  type HttpSecurityOptions, type HttpSettings, type JsonRpcEnvelope, type RequestContext,
+} from './http-boundary.js';
 
 export interface HttpAdapterOptions {
   port?: number;
   host?: string;
   runStore?: RunStore;
   serverFactory?: () => Server;
+  /** Overrides the MCP_HTTP_* environment settings. */
+  security?: HttpSecurityOptions;
 }
 
 /** Additive health fields, present only in passive mode so the autonomous payload is unchanged. */
@@ -28,299 +33,122 @@ function passiveFields(): Record<string, unknown> {
  * - Inspects and echoes Mcp-Method and Mcp-Name headers.
  * - Supports MCP 2026 Tasks-as-extension (tasks/get, tasks/list, tasks/update).
  * - Exposes health check (/healthz) and discovery (/discovery, /mcp).
+ * - Host, Origin and bearer token are checked by HttpBoundary before any route here runs.
  */
 export class HttpAdapter {
-  private serverFactory: () => Server;
-  private options: HttpAdapterOptions;
-  private httpServer?: http.Server;
+  private readonly serverFactory: () => Server;
+  private readonly runStore?: RunStore;
+  private readonly settings: HttpSettings;
+  private readonly boundary: HttpBoundary;
 
+  /** Throws when the HTTP configuration is incomplete or invalid. */
   constructor(serverOrFactory: Server | (() => Server), options: HttpAdapterOptions = {}) {
     this.serverFactory = typeof serverOrFactory === 'function'
       ? serverOrFactory
       : (options.serverFactory ?? (() => serverOrFactory));
-    this.options = {
-      port: options.port ?? 8011,
-      host: options.host ?? '0.0.0.0',
-      runStore: options.runStore,
-    };
+    this.runStore = options.runStore;
+    this.settings = resolveHttpSettings(options, 8011);
+    this.boundary = new HttpBoundary(this.settings, (req, res, context) => this.route(req, res, context));
   }
 
-  async start(): Promise<void> {
-    this.httpServer = http.createServer(async (req, res) => {
-      try {
-        const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-        const pathname = url.pathname;
-
-        // Health endpoint (for PM2, k8s, supergateway parity)
-        if (req.method === 'GET' && pathname === '/healthz') {
-          res.writeHead(200, {
-            'Content-Type': 'application/json',
-            'Cache-Control': 'no-store',
-          });
-          res.end(JSON.stringify({
-            status: 'ok',
-            server: 'chaining-mcp',
-            role: 'hela-mitosis',
-            transport: 'stateless-http',
-            version: MCP_SERVER_VERSION,
-            protocolVersion: '2026-07-28',
-            ...passiveFields(),
-          }));
-          return;
-        }
-
-        // Discovery endpoint per MCP 2026 (GET /discovery or GET /mcp)
-        if (req.method === 'GET' && (pathname === '/discovery' || pathname === '/mcp')) {
-          res.writeHead(200, {
-            'Content-Type': 'application/json',
-            'Cache-Control': 'public, max-age=300',
-            'mcp-protocol-version': '2026-07-28',
-          });
-          res.end(JSON.stringify({
-            name: 'chaining-mcp-server',
-            version: MCP_SERVER_VERSION,
-            protocolVersion: '2026-07-28',
-            role: 'hela-mitosis',
-            capabilities: {
-              tools: { listChanged: false },
-              resources: { listChanged: false },
-              tasks: { enabled: true },
-            },
-            cache: {
-              tools: { ttlMs: 300000, scope: 'global' },
-              resources: { ttlMs: 300000, scope: 'global' },
-            },
-            endpoints: {
-              mcp: '/mcp',
-              health: '/healthz',
-              discovery: '/discovery',
-            },
-          }));
-          return;
-        }
-
-        // Handle POST / or /mcp (MCP JSON-RPC)
-        if (req.method === 'POST' && (pathname === '/' || pathname === '/mcp')) {
-          // Normalize client protocol version and accept header for underlying SDK compatibility
-          const clientVersion = req.headers['mcp-protocol-version'] as string | undefined;
-          if (!clientVersion || clientVersion === '2026-07-28') {
-            req.headers['mcp-protocol-version'] = '2025-06-18';
-          }
-          const accept = (req.headers['accept'] as string) || '';
-          if (!accept.includes('text/event-stream') || !accept.includes('application/json')) {
-            req.headers['accept'] = 'application/json, text/event-stream';
-          }
-
-          // Mutate rawHeaders to align with getRequestListener from @hono/node-server
-          let hasAccept = false;
-          let hasProtocol = false;
-          if (req.rawHeaders) {
-            for (let i = 0; i < req.rawHeaders.length; i += 2) {
-              const h = req.rawHeaders[i].toLowerCase();
-              if (h === 'accept') {
-                req.rawHeaders[i + 1] = 'application/json, text/event-stream';
-                hasAccept = true;
-              } else if (h === 'mcp-protocol-version') {
-                if (!clientVersion || clientVersion === '2026-07-28') {
-                  req.rawHeaders[i + 1] = '2025-06-18';
-                }
-                hasProtocol = true;
-              }
-            }
-            if (!hasAccept) {
-              req.rawHeaders.push('Accept', 'application/json, text/event-stream');
-            }
-            if (!hasProtocol) {
-              req.rawHeaders.push('Mcp-Protocol-Version', '2025-06-18');
-            }
-          }
-
-          // Read headers for routing/echo
-          const mcpMethod = (req.headers['mcp-method'] as string) || '';
-          const mcpName = (req.headers['mcp-name'] as string) || '';
-
-          if (mcpMethod) res.setHeader('mcp-method', mcpMethod);
-          if (mcpName) res.setHeader('mcp-name', mcpName);
-          res.setHeader('mcp-protocol-version', clientVersion || '2026-07-28');
-
-          // Intercept MCP 2026 Tasks extension & server/discover methods if present in body
-          const bodyBuffer: Buffer[] = [];
-          req.on('data', chunk => bodyBuffer.push(chunk));
-          req.on('end', async () => {
-            const rawBody = Buffer.concat(bodyBuffer).toString('utf8');
-            let parsedBody: any;
-            try {
-              parsedBody = rawBody ? JSON.parse(rawBody) : null;
-            } catch {
-              parsedBody = null;
-            }
-
-            const method = parsedBody?.method || mcpMethod;
-
-            // Handle Tasks extension
-            if (method && method.startsWith('tasks/')) {
-              const runStore = this.options.runStore;
-              const id = parsedBody?.id ?? null;
-
-              if (method === 'tasks/get') {
-                const taskId = parsedBody?.params?.taskId || parsedBody?.params?.id || parsedBody?.params?.runId;
-                const runData = runStore ? runStore.getRun(taskId) : null;
-                if (!runData) {
-                  res.writeHead(404, { 'Content-Type': 'application/json' });
-                  res.end(JSON.stringify({
-                    jsonrpc: '2.0',
-                    id,
-                    error: { code: -32004, message: `Task '${taskId}' not found` },
-                  }));
-                  return;
-                }
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                  jsonrpc: '2.0',
-                  id,
-                  result: {
-                    task: runData.run,
-                    steps: runData.steps,
-                    events: runData.events,
-                  },
-                }));
-                return;
-              }
-
-              if (method === 'tasks/list') {
-                const limit = parsedBody?.params?.limit || 50;
-                let runs: any[] = [];
-                if (runStore && (runStore as any).db) {
-                  runs = (runStore as any).db.prepare('SELECT * FROM runs ORDER BY created_at DESC LIMIT ?').all(limit);
-                }
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                  jsonrpc: '2.0',
-                  id,
-                  result: { tasks: runs },
-                }));
-                return;
-              }
-
-              if (method === 'tasks/update') {
-                const taskId = parsedBody?.params?.taskId || parsedBody?.params?.id;
-                const status = parsedBody?.params?.status;
-                if (runStore && taskId && status) {
-                  runStore.finishRun(taskId, status);
-                }
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                  jsonrpc: '2.0',
-                  id,
-                  result: { ok: true, taskId, status },
-                }));
-                return;
-              }
-            }
-
-            // Handle server/discover RPC
-            if (method === 'server/discover') {
-              const id = parsedBody?.id ?? null;
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({
-                jsonrpc: '2.0',
-                id,
-                result: {
-                  name: 'chaining-mcp-server',
-                  version: MCP_SERVER_VERSION,
-                  protocolVersion: '2026-07-28',
-                  role: 'hela-mitosis',
-                  capabilities: {
-                    tools: {},
-                    resources: {},
-                    tasks: {},
-                  },
-                  cache: {
-                    tools: { ttlMs: 300000, scope: 'global' },
-                    resources: { ttlMs: 300000, scope: 'global' },
-                  },
-                },
-              }));
-              return;
-            }
-
-            // Pass standard MCP requests to a fresh per-request StreamableHTTPServerTransport
-            try {
-              const mcpServer = this.serverFactory();
-              const transport = new StreamableHTTPServerTransport({
-                sessionIdGenerator: undefined,
-                enableJsonResponse: true,
-              });
-              await mcpServer.connect(transport);
-              await transport.handleRequest(req, res, parsedBody);
-              res.on('close', () => {
-                transport.close().catch(() => {});
-                mcpServer.close().catch(() => {});
-              });
-            } catch (transportErr) {
-              console.error('Stateless transport error:', transportErr);
-              if (!res.headersSent) {
-                res.writeHead(500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({
-                  jsonrpc: '2.0',
-                  error: { code: -32603, message: 'Internal server error', data: String(transportErr) },
-                  id: parsedBody?.id ?? null,
-                }));
-              }
-            }
-          });
-          return;
-        }
-
-        // In stateless mode, GET SSE streaming is disallowed
-        if (req.method === 'GET' && (pathname === '/' || pathname === '/mcp')) {
-          res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST, GET' });
-          res.end(JSON.stringify({
-            jsonrpc: '2.0',
-            error: { code: -32000, message: 'Method not allowed in stateless mode. Use POST.' },
-            id: null,
-          }));
-          return;
-        }
-
-        // Unmatched endpoint
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          error: 'Not Found',
-          endpoints: ['/mcp', '/healthz', '/discovery'],
-        }));
-      } catch (err) {
-        console.error('Error handling HTTP request:', err);
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            jsonrpc: '2.0',
-            error: { code: -32603, message: 'Internal server error' },
-            id: null,
-          }));
-        }
-      }
-    });
-
-    return new Promise((resolve, reject) => {
-      this.httpServer!.listen(this.options.port, this.options.host, () => {
-        console.error(
-          `Chaining MCP Server running on HTTP (${this.options.host}:${this.options.port}, stateless MCP 2026)`
-        );
-        resolve();
-      });
-      this.httpServer!.on('error', reject);
-    });
+  /** Resolves with the bound port. */
+  async start(): Promise<number> {
+    const port = await this.boundary.listen();
+    console.error(`Chaining MCP Server running on HTTP (${this.settings.host}:${port}, stateless MCP 2026)`);
+    return port;
   }
 
   async close(): Promise<void> {
-    const httpServer = this.httpServer;
-    this.httpServer = undefined;
-    if (httpServer) {
-      await new Promise<void>((resolve) => {
-        httpServer.close(() => resolve());
-        httpServer.closeAllConnections();
+    await this.boundary.close();
+  }
+
+  private async route(req: IncomingMessage, res: ServerResponse, { path, authorized }: RequestContext): Promise<void> {
+    if (req.method === 'GET' && path === '/healthz') {
+      return sendJson(res, 200, authorized ? {
+        status: 'ok',
+        server: 'chaining-mcp',
+        role: 'hela-mitosis',
+        transport: 'stateless-http',
+        version: MCP_SERVER_VERSION,
+        protocolVersion: '2026-07-28',
+        ...passiveFields(),
+      } : { status: 'ok' });
+    }
+
+    if (req.method === 'GET' && (path === '/discovery' || path === '/mcp')) {
+      return sendJson(res, 200, {
+        name: 'chaining-mcp-server',
+        version: MCP_SERVER_VERSION,
+        protocolVersion: '2026-07-28',
+        role: 'hela-mitosis',
+        capabilities: {
+          tools: { listChanged: false },
+          resources: { listChanged: false },
+          tasks: { enabled: true },
+        },
+        cache: {
+          tools: { ttlMs: 300000, scope: 'global' },
+          resources: { ttlMs: 300000, scope: 'global' },
+        },
+        endpoints: { mcp: '/mcp', health: '/healthz', discovery: '/discovery' },
+      }, { 'mcp-protocol-version': '2026-07-28' });
+    }
+
+    if (path !== '/' && path !== '/mcp') throw new HttpError(404, 'Not found');
+    if (req.method !== 'POST') {
+      throw new HttpError(405, 'Method not allowed in stateless mode. Use POST.', -32000, { Allow: 'POST, GET' });
+    }
+
+    const body = await readEnvelope(req, this.settings.maxBodyBytes);
+    normalizeMcpHeaders(req, res);
+    if (body.method?.startsWith('tasks/')) return this.handleTask(res, body);
+    if (body.method === 'server/discover') {
+      return sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id: body.id ?? null,
+        result: {
+          name: 'chaining-mcp-server',
+          version: MCP_SERVER_VERSION,
+          protocolVersion: '2026-07-28',
+          role: 'hela-mitosis',
+          capabilities: { tools: {}, resources: {}, tasks: {} },
+          cache: {
+            tools: { ttlMs: 300000, scope: 'global' },
+            resources: { ttlMs: 300000, scope: 'global' },
+          },
+        },
       });
     }
+    await serveStateless(this.serverFactory, req, res, body);
+  }
+
+  private handleTask(res: ServerResponse, { id, method, params = {} }: JsonRpcEnvelope): void {
+    const fail = (status: number, code: number, message: string): void =>
+      sendJson(res, status, { jsonrpc: '2.0', id: id ?? null, error: { code, message } });
+    const succeed = (result: unknown): void => sendJson(res, 200, { jsonrpc: '2.0', id, result });
+
+    if (id === undefined) return fail(400, -32600, 'Invalid Request: task methods need an id');
+    if (method !== 'tasks/get' && method !== 'tasks/list' && method !== 'tasks/update') return fail(404, -32601, 'Method not found');
+    if (!this.runStore) return fail(503, -32000, 'Task store is not available');
+
+    if (method === 'tasks/list') {
+      const limit = params['limit'] ?? 50;
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 100) return fail(400, -32602, 'limit must be an integer from 1 to 100');
+      return succeed({ tasks: this.runStore.listRuns(limit) });
+    }
+
+    const taskId = params['taskId'] ?? params['id'] ?? params['runId'];
+    if (typeof taskId !== 'string' || !taskId.trim() || taskId.length > 256) return fail(400, -32602, 'taskId must be a string of 1 to 256 characters');
+    if (method === 'tasks/get') {
+      const stored = this.runStore.getRun(taskId);
+      return stored ? succeed({ task: stored.run, steps: stored.steps, events: stored.events }) : fail(404, -32004, 'Task not found');
+    }
+
+    const status = params['status'] as RunStatus;
+    if (!TERMINAL_RUN_STATUSES.includes(status)) return fail(400, -32602, `status must be one of: ${TERMINAL_RUN_STATUSES.join(', ')}`);
+    const outcome = this.runStore.closeRun(taskId, status);
+    if (outcome === 'missing') return fail(404, -32004, 'Task not found');
+    if (outcome === 'conflict') return fail(409, -32005, 'Task already ended with a different status');
+    return succeed({ ok: true, taskId, status });
   }
 }

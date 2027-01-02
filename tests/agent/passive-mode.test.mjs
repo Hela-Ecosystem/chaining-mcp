@@ -252,7 +252,9 @@ describe('passive server over stdio', () => {
 
 describe('passive server over HTTP', () => {
   test('same filtering and refusal, and healthz only adds fields', async () => {
-    await withEnv({ MITOSIS_EXTERNAL_ORCHESTRATOR: 'passive', CHAINING_LLM_ENABLED: 'true' }, async () => {
+    const token = 'test-token-0123456789abcdef0123456789';
+    const requestInit = { headers: { Authorization: `Bearer ${token}` } };
+    await withEnv({ MITOSIS_EXTERNAL_ORCHESTRATOR: 'passive', CHAINING_LLM_ENABLED: 'true', MCP_HTTP_TOKEN: token }, async () => {
       const server = new ChainingMCPServer();
       const port = await freePort();
       const logged = [];
@@ -260,10 +262,10 @@ describe('passive server over HTTP', () => {
       await server.start({ transport: 'http', port, host: '127.0.0.1' });
       const client = new Client({ name: 'passive-http', version: '1.0.0' });
       try {
-        const health = await (await fetch(`http://127.0.0.1:${port}/healthz`)).json();
+        const health = await (await fetch(`http://127.0.0.1:${port}/healthz`, requestInit)).json();
         assert.deepEqual(Object.keys(health), ['status', 'server', 'role', 'transport', 'version', 'protocolVersion', 'mode', 'externalOrchestrator']);
         assert.deepEqual([health.status, health.mode, health.externalOrchestrator], ['ok', 'passive', 'passive']);
-        await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)));
+        await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit }));
         assert.deepEqual(await names(client), [...ALLOWED, ...LLM].sort());
         console.error = (...args) => logged.push(args.join(' '));
         for (const name of OMITTED) {

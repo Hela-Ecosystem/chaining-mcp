@@ -25,6 +25,7 @@ import { RunStore } from './agent/run-store.js';
 import { MCP_SERVER_VERSION } from './version.js';
 
 const LOCAL_SERVERS = new Set(['local', 'hela-mitosis', 'mitosis', 'chaining-mcp', 'chaining-mcp-server']);
+const LOCAL_CELL = 'hela-mitosis';
 const LOCAL_TOOLS = new Set(allTools.map(tool => tool.name));
 const NON_REENTRANT = new Set(['workflow_orchestrator', 'agent_run']);
 
@@ -72,28 +73,32 @@ export class ChainingMCPServer {
       this.llmManager
     );
 
-    this.workflowOrchestrator.setTransport(async (serverName, toolName, parameters, signal) => {
-      const owner = serverName === 'local' ? this.ownerOfTool(toolName) : undefined;
-      const server = owner?.server ?? serverName;
-      const isLocal = LOCAL_SERVERS.has(server);
-      const prefix = isLocal ? 'hela_mitosis_' : `${server.replace(/-/g, '_')}_`;
-      const name = owner?.name ?? (toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName);
+    this.workflowOrchestrator.setTransport(async (server, name, parameters, signal) => {
       if (NON_REENTRANT.has(name)) {
         throw new Error(`tool '${name}' is not re-entrant inside workflows`);
       }
-      if (!isLocal) {
+      if (server !== LOCAL_CELL) {
         if (!runtimeTransport) throw new Error(`No runtime transport bound for server '${server}': HELA_RUNTIME_URL is not set. The HeLa runtime sets it when it hosts Mitosis (hela-runtime >= 1.4.3); when running Mitosis standalone, set it to the runtime's Streamable HTTP endpoint (e.g. http://127.0.0.1:8787/mcp) so cross-cell steps can run`);
         return runtimeTransport(server, name, parameters, signal);
       }
       if (!LOCAL_TOOLS.has(name)) throw new Error(`Unknown tool: ${name}`);
       return this.requestHandlers.handleToolCall(name, parameters, signal);
-    });
+    }, (serverName, toolName) => this.resolveTarget(serverName, toolName));
 
     this.runStore = new RunStore();
     this.workflowOrchestrator.attachRunStore(this.runStore);
 
     // Initialize MCP server
     this.server = this.createMcpServer();
+  }
+
+  /** Canonical cell and tool of a request, before policy and transport see it. */
+  private resolveTarget(serverName: string, toolName: string): { server: string; tool: string } {
+    const owner = serverName === 'local' ? this.ownerOfTool(toolName) : undefined;
+    if (owner) return { server: owner.server, tool: owner.name };
+    const server = LOCAL_SERVERS.has(serverName) ? LOCAL_CELL : serverName;
+    const prefix = `${server.replace(/-/g, '_')}_`;
+    return { server, tool: toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName };
   }
 
   /**
@@ -240,9 +245,7 @@ export class ChainingMCPServer {
   async start(options: { transport?: 'stdio' | 'http'; port?: number; host?: string } = {}): Promise<void> {
     const transportMode = options.transport || (process.env.MCP_TRANSPORT === 'http' ? 'http' : 'stdio');
     if (transportMode === 'http') {
-      const port = options.port ?? (process.env.PORT ? parseInt(process.env.PORT, 10) : 8011);
-      const host = options.host ?? process.env.HOST ?? '0.0.0.0';
-      this.httpAdapter = new HttpAdapter(() => this.createMcpServer(), { port, host, runStore: this.runStore });
+      this.httpAdapter = new HttpAdapter(() => this.createMcpServer(), { port: options.port, host: options.host, runStore: this.runStore });
       await this.httpAdapter.start();
     } else {
       const transport = new StdioServerTransport();

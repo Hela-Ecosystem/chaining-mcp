@@ -165,7 +165,9 @@ python3 scripts/vault.py import --in /tmp/vault.enc --mode merge
 python3 scripts/vault.py import --in /tmp/vault.enc --mode replace
 ```
 
-`export` creates a single Fernet-encrypted blob (`0600`) using the same master key. `import --mode merge` upserts, `replace` wipes first.
+`export` writes one encrypted file (`0600`) using the same master key and a new random salt. It replaces an existing regular file and refuses a symlink. `import --mode merge` upserts and skips invalid entries. `replace` checks every entry first, then wipes and loads; one invalid entry stops it with the vault unchanged.
+
+Files exported by older versions still import. Older versions cannot read the new format, so update `vault.py` on the receiving machine before you send it an export.
 
 ### Delete a credential
 
@@ -322,7 +324,8 @@ The CLI applies mode `0700` to runtime and backup directories and `0600` to the 
 - Input is validated: service 1–128 chars, master key minimum 8 chars (12+ recommended), card Luhn + expiry + CVV checks, field size caps, import size caps.
 - The master key cannot be recovered from the database. Losing it makes the passwords unrecoverable.
 - A process with access to the master key and vault files can decrypt stored passwords.
-- `export` blobs are Fernet-encrypted with the same master key (fixed export salt, `0600`); same key is required to import.
+- `export` files are Fernet-encrypted with the same master key and a random 16-byte salt stored in the file (`0600`); the same key is required to import.
+- Masked output hides values of 8 characters or fewer completely, and PIN, CVV and OTP fields at any length. Card numbers keep their last 4 digits.
 
 ## Backup and recovery
 

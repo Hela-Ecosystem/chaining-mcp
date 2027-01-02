@@ -69,7 +69,6 @@
 | `CHAINING_LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter or OpenAI-compatible endpoint URL |
 | `CHAINING_LLM_MAX_TOKENS` | `1024` | Maximum tokens per internal generation request |
 | `CHAINING_LLM_TIMEOUT_MS` | `4000` | AbortController timeout for LLM network requests |
-| `GITHUB_TOKEN` | *optional* | Personal access token for remote GitHub instruction syncing |
 | `DISABLE_THOUGHT_LOGGING` | `false` | When true, suppresses terminal thought rendering in sequential thinking |
 | `MCP_DISCOVERY_CONFIG_PATHS` | *auto* | JSON array of paths to custom MCP config files |
 | `MCP_SERVERS` | *none* | Direct JSON definition of MCP servers |
@@ -82,5 +81,5 @@
 The server is engineered to operate 100% autonomously without any API keys configured:
 
 - **No `OPENROUTER_API_KEY`**: LLM tools gracefully and instantly degrade to local heuristic planning (`llm_suggest_route` returns heuristic routing in <30ms, `llm_decompose_task` returns structured subtasks in <1ms, `llm_summarize` uses local text bounds).
-- **No `GITHUB_TOKEN`**: Awesome Copilot tools operate completely offline using the built-in local catalog.
+- **No `awesome-copilot` server configured**: Awesome Copilot tools operate completely offline using the built-in local catalog.
 - **Zero Process Hangs**: All tools have deterministic bounded timeouts with structured error and fallback responses.

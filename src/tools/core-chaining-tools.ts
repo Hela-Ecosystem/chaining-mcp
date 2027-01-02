@@ -3,7 +3,7 @@ import { Tool } from '@modelcontextprotocol/sdk/types.js';
 export const coreChainingTools: Tool[] = [
   {
     name: 'list_mcp_servers',
-    description: 'Lists all discovered MCP servers on the system',
+    description: 'Lists all discovered MCP servers: name, trust (approved, catalog or unapproved), capabilities and env variable names. Commands, arguments and values are not returned',
     inputSchema: {
       type: 'object',
       properties: {},

@@ -16,15 +16,9 @@ export class ResourceHandlers {
   async handleReadResource(uri: string): Promise<any> {
     switch (uri) {
       case 'chaining://servers':
-        const servers = this.discovery.getServers();
+        const servers = this.discovery.getPublicServers();
         return {
-          servers: servers.map(server => ({
-            name: server.name || 'Unknown',
-            command: server.command,
-            args: server.args,
-            env: server.env,
-            capabilities: server.capabilities,
-          })),
+          servers,
           total: servers.length,
         };
 

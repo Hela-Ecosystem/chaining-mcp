@@ -114,7 +114,7 @@ export async function runAgentWorkflow(input: AgentWorkflowInput): Promise<{
       return input.orchestrator.executeTool(tool, (args as Record<string, unknown>) || {}, {
         serverName: input.serverName,
         signal,
-        run: store ? { run_id: workflowId, step_id: `call-${callSeq}`, attempt: 1, policy_profile: 'full-access' } : undefined,
+        run: store ? { run_id: workflowId, step_id: `call-${callSeq}`, attempt: 1, policy_profile: input.orchestrator.policyProfile } : undefined,
       });
     },
   };

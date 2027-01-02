@@ -1,4 +1,15 @@
 # Changelog
+## [Unreleased]
+
+### Security
+- **Breaking:** HTTP mode needs `MCP_HTTP_TOKEN`, and `MCP_HTTP_ALLOWED_HOSTS` for a non-loopback address. `Host`, `Origin`, content type and body size are checked before any handler. `MCP_HTTP_ALLOW_INSECURE=true` opts out of the token. `tasks/*` parameters are validated and a finished run cannot be reopened. (`chaining-mcp#41`)
+- **Breaking:** servers defined in the workspace are listed but not started, unless approved with `MITOSIS_APPROVED_CONFIGS`. Started servers no longer inherit the Mitosis environment. The built-in `awesome-copilot` entry that ran a DLL from `/tmp` is gone. (`chaining-mcp#40`)
+- **Breaking:** `list_mcp_servers` and `chaining://servers` return `trust` and `envNames` instead of `command`, `args` and `env`. (`chaining-mcp#42`)
+- **Breaking:** skills that are links to folders outside the skills dirs are skipped until their parent is listed in `MITOSIS_TRUSTED_SKILL_ROOTS`. Links inside a skill are never followed. The GitHub skill installer refuses links and installs all requested skills or none. (`chaining-mcp#42`)
+- `HELA_POLICY_PROFILE=constrained` now applies to agent runs, `sequentialthinking` and workflow steps, on the resolved tool. An unknown profile name stops startup instead of giving full access. (`chaining-mcp#43`)
+- With `HELA_AGENT_ALLOW_WRITES=true`, each argument must appear in the task as a separate, exact value; part of a path no longer counts. (`chaining-mcp#43`)
+- `mema-vault`: exports use a new random salt in a versioned file. Old exports still import; older versions cannot read new ones. A replace import checks every entry before it changes the vault. Secrets up to 8 characters and PIN, CVV and OTP fields are fully masked. (`chaining-mcp#44`)
+
 ## [3.3.0] - 2026-12-28
 
 ### Fixed

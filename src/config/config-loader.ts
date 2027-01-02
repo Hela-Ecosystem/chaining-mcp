@@ -1,8 +1,8 @@
 import { assertWritablePath } from './reserved-paths.js';
-import { readFile, access } from 'fs/promises';
-import { join, dirname } from 'path';
+import { join } from 'path';
 import { homedir } from 'os';
 import { DiscoveryConfig, defaultDiscoveryConfig } from './discovery-config.js';
+import { readConfigSource } from './server-approval.js';
 
 export class ConfigLoader {
   private config: DiscoveryConfig;
@@ -22,7 +22,8 @@ export class ConfigLoader {
       return this.config;
     }
 
-    // Try to load from config file
+    // Try to load from config file. A workspace file counts only when the operator approved it:
+    // it can define servers to start.
     const configPaths = [
       join(process.cwd(), 'discovery-config.json'),
       join(process.cwd(), '.mcp', 'discovery-config.json'),
@@ -32,9 +33,12 @@ export class ConfigLoader {
 
     for (const configPath of configPaths) {
       try {
-        await access(configPath);
-        const configContent = await readFile(configPath, 'utf-8');
-        const fileConfig = JSON.parse(configContent);
+        const source = await readConfigSource(configPath);
+        if (!source.trust) {
+          console.error(`Ignoring unapproved discovery config: ${configPath}`);
+          continue;
+        }
+        const fileConfig = JSON.parse(source.content);
         this.config = this.mergeConfigs(defaultDiscoveryConfig, fileConfig);
         return this.config;
       } catch (error) {
@@ -44,6 +48,7 @@ export class ConfigLoader {
     }
 
     // Return default config if no custom config found
+    this.config = defaultDiscoveryConfig;
     return this.config;
   }
 

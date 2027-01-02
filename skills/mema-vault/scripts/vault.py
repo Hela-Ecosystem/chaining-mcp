@@ -33,8 +33,13 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("MEMA_VAULT_DB_PATH", BASE_DIR / "data" / "vault.db"))
 SALT_PATH = Path(os.environ.get("MEMA_VAULT_SALT_PATH", BASE_DIR / "data" / "salt.bin"))
-EXPORT_SALT = b"mema-vault-export-v1"
-EXPORT_VERSION = 2
+# Reading v1/v2 exports only; new exports carry their own random salt.
+LEGACY_EXPORT_SALT = b"mema-vault-export-v1"
+EXPORT_FORMAT = "mema-vault-export"
+EXPORT_VERSION = 3
+EXPORT_SALT_LEN = 16
+PAYLOAD_VERSION = 2
+MAX_IMPORT_BYTES = 10 * 1024 * 1024
 WARN_DAYS = 90
 DEFAULT_BACKUP_RETENTION = 30
 VERIFIER_PLAINTEXT = b"mema-vault-verifier-v1"
@@ -159,8 +164,68 @@ def get_fernet(master_key=None):
         raise VaultError(f"cannot derive key: {exc}")
 
 
-def get_export_fernet(master_key=None):
-    return derive_fernet(master_key or get_master_key(), EXPORT_SALT)
+def seal_export(payload, master_key=None):
+    salt = os.urandom(EXPORT_SALT_LEN)
+    token = derive_fernet(master_key or get_master_key(), salt).encrypt(payload)
+    envelope = {
+        "format": EXPORT_FORMAT,
+        "version": EXPORT_VERSION,
+        "salt": base64.b64encode(salt).decode(),
+        "token": token.decode(),
+    }
+    return json.dumps(envelope).encode() + b"\n"
+
+
+def open_export(blob, master_key=None):
+    """Decrypt an export. Only a bare Fernet token is read as a legacy v1/v2 file."""
+    if re.fullmatch(rb"gAAAA[A-Za-z0-9_-]+={0,2}", blob):
+        salt, token = LEGACY_EXPORT_SALT, blob
+    else:
+        try:
+            envelope = json.loads(blob.decode("ascii"))
+        except (ValueError, RecursionError):
+            raise VaultError("not a mema-vault export file") from None
+        if not isinstance(envelope, dict) or envelope.get("format") != EXPORT_FORMAT:
+            raise VaultError("not a mema-vault export file")
+        version = envelope.get("version")
+        if type(version) is not int or version != EXPORT_VERSION:
+            raise VaultError(f"unsupported export version: {version!r}")
+        if set(envelope) != {"format", "version", "salt", "token"}:
+            raise VaultError("malformed export envelope")
+        try:
+            salt = base64.b64decode(envelope["salt"], validate=True)
+            token = envelope["token"].encode("ascii")
+        except (TypeError, ValueError, AttributeError):
+            raise VaultError("malformed export envelope") from None
+        if len(salt) != EXPORT_SALT_LEN:
+            raise VaultError("malformed export envelope: wrong salt size")
+    try:
+        return derive_fernet(master_key or get_master_key(), salt).decrypt(token)
+    except InvalidToken:
+        raise VaultError("invalid master key for import file or corrupted file") from None
+
+
+def write_private_file(path, content):
+    """Replace path atomically with a 0600 file; links and special files are refused."""
+    path = Path(path)
+    temp_name = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+            raise VaultError(f"refusing to write export: {path} is not a regular file")
+        descriptor, temp_name = tempfile.mkstemp(prefix=".vault-export-", dir=path.parent)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+        temp_name = None
+        _fsync_directory(path.parent)
+    except OSError as exc:
+        raise VaultError(f"cannot write export file: {exc}") from exc
+    finally:
+        if temp_name:
+            os.unlink(temp_name)
 
 
 # ---------------------------------------------------------------------------
@@ -757,16 +822,32 @@ def parse_field_args(field_list, fields_json):
 # Masking / display
 # ---------------------------------------------------------------------------
 
+FULL_MASK = "********"
+# Short numeric codes: any visible digit gives away too much, whatever the length.
+CODE_WORDS = {"pin", "cvv", "cvc", "cvv2", "otp", "totp", "passcode"}
+SECRET_WORDS = {"password", "passwd", "pass", "passphrase", "secret", "token", "key", "apikey"}
+
+
+def _name_words(name):
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    return set(re.split(r"[\s_\-]+", spaced.lower()))
+
+
 def mask_password(password):
-    if len(password) > 4:
+    if len(password) > 8:
         return password[:2] + "*" * (len(password) - 4) + password[-2:]
-    return "****"
+    return FULL_MASK
 
 
 def mask_field(kind, name, value):
-    if kind == "card" and name == "number" and len(value) >= 4:
+    if not value:
+        return value
+    words = _name_words(name)
+    if words & CODE_WORDS:
+        return FULL_MASK
+    if kind == "card" and name == "number" and len(value) > 8:
         return "*" * (len(value) - 4) + value[-4:]
-    if value and name in KIND_SCHEMAS.get(kind, {}).get("sensitive", []):
+    if name in KIND_SCHEMAS.get(kind, {}).get("sensitive", []) or words & SECRET_WORDS:
         return mask_password(value)
     return value
 
@@ -1155,7 +1236,6 @@ def export_vault(out_path, fmt="enc"):
     if fmt != "enc":
         raise VaultError(f"unsupported export format: {fmt}")
     fernet = get_fernet()
-    export_fernet = get_export_fernet()
     with database() as connection:
         validate_key(connection, fernet)
         try:
@@ -1183,18 +1263,36 @@ def export_vault(out_path, fmt="enc"):
             }
         )
     payload = json.dumps(
-        {"version": EXPORT_VERSION, "exported_at": _now_iso(), "credentials": creds},
+        {"version": PAYLOAD_VERSION, "exported_at": _now_iso(), "credentials": creds},
         ensure_ascii=False,
     ).encode()
-    token = export_fernet.encrypt(payload)
-    out_path = Path(out_path)
-    try:
-        out_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        out_path.write_bytes(token)
-        out_path.chmod(0o600)
-    except OSError as exc:
-        raise VaultError(f"cannot write export file: {exc}") from exc
+    write_private_file(out_path, seal_export(payload))
     print(f"Exported {len(creds)} credential(s) to {out_path} (encrypted, 0600)")
+
+
+def _prepare_import_entry(entry):
+    if not isinstance(entry, dict):
+        raise VaultError("entry is not an object")
+    service = validate_service(entry.get("service", ""))
+    kind = validate_kind(entry.get("kind", "login"))
+    username = validate_username(entry.get("username", ""))
+    meta = validate_meta(entry.get("meta", ""))
+    password = entry.get("password") or ""
+    fields = entry.get("fields") or {}
+    if not isinstance(fields, dict):
+        raise VaultError("fields must be an object")
+    # v1 compat: password-only entries.
+    if kind == "login" and "password" in fields and not password:
+        fields = dict(fields)
+        password = fields.pop("password") or ""
+    if not isinstance(password, str) or len(password) > MAX_FIELD_VALUE_LEN:
+        raise VaultError("invalid password value")
+    fields = validate_fields(kind, fields)
+    updated_at = entry.get("updated_at") or _now_iso()
+    created_at = entry.get("created_at") or updated_at
+    if not isinstance(updated_at, str) or not isinstance(created_at, str):
+        raise VaultError("invalid timestamp")
+    return service, kind, username, password, fields, meta, updated_at, created_at
 
 
 def import_vault(in_path, mode="merge"):
@@ -1204,68 +1302,53 @@ def import_vault(in_path, mode="merge"):
     if not in_path.is_file():
         raise VaultError(f"import file not found: {in_path}")
     try:
-        if in_path.stat().st_size > 10 * 1024 * 1024:
-            raise VaultError("import file too large (>10MB)")
-        token = in_path.read_bytes().strip()
+        with in_path.open("rb") as stream:
+            blob = stream.read(MAX_IMPORT_BYTES + 1)
     except OSError as exc:
         raise VaultError(f"cannot read import file: {exc}") from exc
-    if not token:
+    if len(blob) > MAX_IMPORT_BYTES:
+        raise VaultError("import file too large (>10MB)")
+    blob = blob.strip()
+    if not blob:
         raise VaultError("import file is empty")
-    export_fernet = get_export_fernet()
-    local_fernet = get_fernet()
-    try:
-        payload = export_fernet.decrypt(token)
-    except InvalidToken:
-        raise VaultError("invalid master key for import file or corrupted file") from None
+    payload = open_export(blob)
     try:
         data = json.loads(payload.decode())
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise VaultError(f"invalid import file format: {exc}") from exc
-    creds = data.get("credentials", [])
+    if not isinstance(data, dict) or data.get("version", 1) not in (1, PAYLOAD_VERSION):
+        raise VaultError("invalid import file format")
+    creds = data.get("credentials")
     if not isinstance(creds, list):
         raise VaultError("invalid import file format")
     if len(creds) > 10_000:
         raise VaultError("import file contains too many credentials (>10000)")
+    entries = []
+    skipped = 0
+    for position, entry in enumerate(creds, 1):
+        try:
+            entries.append(_prepare_import_entry(entry))
+        except VaultError as exc:
+            if mode == "replace":
+                raise VaultError(f"entry {position} is invalid, nothing was replaced: {exc}") from exc
+            print(f"Warning: skipping entry {position}: {exc}", file=sys.stderr)
+            skipped += 1
+    local_fernet = get_fernet()
     create_backup(f"import:{mode}")
     with database() as connection:
         ensure_verifier(connection, local_fernet, backup=False)
-        if mode == "replace":
-            try:
+        try:
+            if mode == "replace":
                 connection.execute("DELETE FROM credentials")
-            except sqlite3.Error as exc:
-                raise VaultError(f"cannot clear vault: {exc}") from exc
-        count = 0
-        skipped = 0
-        for c in creds:
-            if not isinstance(c, dict):
-                skipped += 1
-                continue
-            try:
-                service = validate_service(c.get("service", ""))
-                kind = validate_kind(c.get("kind", "login"))
-                username = validate_username(c.get("username", ""))
-                meta = validate_meta(c.get("meta", ""))
-                password = c.get("password") or ""
-                fields = c.get("fields") or {}
-                # v1 compat: password-only entries.
-                if kind == "login" and fields and "password" in fields and not password:
-                    password = fields.pop("password")
-                fields = validate_fields(kind, fields)
-            except VaultError as exc:
-                print(f"Warning: skipping '{c.get('service', '?')}': {exc}", file=sys.stderr)
-                skipped += 1
-                continue
-            updated_at = c.get("updated_at") or _now_iso()
-            created_at = c.get("created_at") or updated_at
-            enc = local_fernet.encrypt(str(password).encode()).decode() if password else ""
-            enc_fields = (
-                local_fernet.encrypt(
-                    json.dumps(fields, ensure_ascii=False).encode()
-                ).decode()
-                if fields
-                else ""
-            )
-            try:
+            for service, kind, username, password, fields, meta, updated_at, created_at in entries:
+                enc = local_fernet.encrypt(password.encode()).decode() if password else ""
+                enc_fields = (
+                    local_fernet.encrypt(
+                        json.dumps(fields, ensure_ascii=False).encode()
+                    ).decode()
+                    if fields
+                    else ""
+                )
                 connection.execute(
                     "INSERT INTO credentials (service, kind, username, encrypted_password, "
                     "encrypted_fields, meta, updated_at, created_at) "
@@ -1276,11 +1359,9 @@ def import_vault(in_path, mode="merge"):
                     "meta=excluded.meta, updated_at=excluded.updated_at",
                     (service, kind, username, enc, enc_fields, meta, updated_at, created_at),
                 )
-            except sqlite3.Error as exc:
-                print(f"Warning: skipping '{service}': {exc}", file=sys.stderr)
-                skipped += 1
-                continue
-            count += 1
+        except sqlite3.Error as exc:
+            raise VaultError(f"import failed, vault unchanged: {exc}") from exc
+    count = len(entries)
     msg = f"Imported {count} credential(s) from {in_path} (mode={mode})"
     if skipped:
         msg += f", skipped {skipped}"

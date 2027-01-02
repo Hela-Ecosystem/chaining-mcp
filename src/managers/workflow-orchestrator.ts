@@ -1,5 +1,6 @@
 import { WorkflowStep, WorkflowOrchestratorInput } from '../types.js';
-import { checkCapability, resolveProfile, type HelaCapabilityContract, type HelaInvocationMeta } from '../agent/capability-policy.js';
+import { checkCapability, PolicyDeniedError, resolveProfile, type HelaCapabilityContract, type HelaInvocationMeta, type PolicyProfile } from '../agent/capability-policy.js';
+import { checkDispatch } from '../agent/tool-risk.js';
 import type { RunStore } from '../agent/run-store.js';
 import { wrapHelaResult } from '../agent/hela-result.js';
 import { toolResultError } from '../agent/execution-result.js';
@@ -24,6 +25,9 @@ export type MCPTransport = (
   parameters: Record<string, unknown>,
   signal?: AbortSignal,
 ) => Promise<unknown>;
+
+/** Maps a requested (server, tool) to the cell and tool that will really run. */
+export type TargetResolver = (serverName: string, toolName: string) => { server: string; tool: string };
 
 export interface WorkflowExecutionResult {
   workflowId: string;
@@ -54,14 +58,27 @@ export class WorkflowOrchestrator {
   private activeWorkflows = new Map<string, WorkflowExecutionResult>();
   private workflowControllers = new Map<string, AbortController>();
   private transport?: MCPTransport;
+  private resolveTarget: TargetResolver = (server, tool) => ({ server: server === 'local' ? 'hela-mitosis' : server, tool });
   /** Registry guard: when set, agent-driven executeTool rejects anything not listed. */
   private allowedTools?: Set<string>;
   /** Durable run store (P0-B1). Attached per process; unset = memory-only. */
   private runStore?: RunStore;
 
-  /** Bind the real MCP transport (e.g. RequestHandlers.handleToolCall). */
-  setTransport(transport: MCPTransport): void {
+  /** The profile is read once, so a bad HELA_POLICY_PROFILE stops startup instead of a later call. */
+  constructor(private readonly profile: PolicyProfile = resolveProfile()) {}
+
+  get policyProfile(): string {
+    return this.profile.name;
+  }
+
+  /**
+   * Bind the real MCP transport (e.g. RequestHandlers.handleToolCall). With a
+   * resolver, policy is decided on the resolved target and the transport
+   * receives that same target, so an alias cannot pass as another tool.
+   */
+  setTransport(transport: MCPTransport, resolveTarget?: TargetResolver): void {
     this.transport = transport;
+    if (resolveTarget) this.resolveTarget = resolveTarget;
   }
 
   /** Attach a durable RunStore; step records then survive restarts. */
@@ -89,8 +106,8 @@ export class WorkflowOrchestrator {
       throw new Error(`tool '${toolName}' is not in the agent tool registry`);
     }
     if (opts.contract) {
-      const decision = checkCapability(opts.contract, resolveProfile());
-      if (!decision.allowed) throw new Error(`policy denied: ${decision.reason}`);
+      const decision = checkCapability(opts.contract, this.profile);
+      if (!decision.allowed) throw new PolicyDeniedError(decision.reason);
     }
     // P0-B2: propagate run_id/step_id to the durable store when attached.
     const store = this.runStore;
@@ -316,7 +333,7 @@ export class WorkflowOrchestrator {
           const failure = toolResultError(result);
           if (failure) throw new Error(failure);
         } catch (error) {
-          if (retryCount >= maxRetries || signal.aborted) throw error;
+          if (retryCount >= maxRetries || signal.aborted || error instanceof PolicyDeniedError) throw error;
           continue;
         }
 
@@ -380,7 +397,11 @@ export class WorkflowOrchestrator {
   ): Promise<unknown> {
     signal?.throwIfAborted();
     if (!this.transport) throw new Error(`No transport bound for server '${serverName}'`);
-    return this.transport(serverName, toolName, parameters, signal);
+    // Every route ends here: agent calls, workflow steps, retries and resumed runs.
+    const target = this.resolveTarget(serverName, toolName);
+    const decision = checkDispatch(target.server, target.tool, this.profile);
+    if (!decision.allowed) throw new PolicyDeniedError(decision.reason);
+    return this.transport(target.server, target.tool, parameters, signal);
   }
 
   private aggregateResults(steps: WorkflowStepResult[], totalSteps: number): any {
